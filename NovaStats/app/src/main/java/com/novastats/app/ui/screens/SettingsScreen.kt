@@ -1135,6 +1135,30 @@ private fun ServicePage(onOpenHealth: () -> Unit = {}) {
                 }
             }
         }
+        SectionTitle("🔎 Journal d'audit (diagnostic)")
+        NovaCard {
+            Column(Modifier.padding(16.dp)) {
+                val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
+                Text(
+                    "Étapes du recalcul avec le nombre d'écoutes avant/après. **Ce ne sont pas des plantages** : " +
+                        "aucune pile d'appels, juste une trace horodatée. Séparé du journal ci-dessus depuis la 0.22.80 " +
+                        "(avant, ces lignes s'affichaient comme des « RuntimeException » et masquaient les vraies erreurs).",
+                    color = theme.textSecondary, style = MaterialTheme.typography.bodySmall
+                )
+                Spacer(Modifier.height(8.dp))
+                if (audit.isBlank()) Text("Aucune trace d'audit pour l'instant.", color = theme.text)
+                else {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(onClick = { clipboard.setText(androidx.compose.ui.text.AnnotatedString(audit)) }, modifier = Modifier.weight(1f)) { Text("📋 Copier", color = theme.primary) }
+                        OutlinedButton(onClick = { com.novastats.app.util.CrashJournal.clearAudit(context); audit = "" }, modifier = Modifier.weight(1f)) { Text("🗑️ Effacer", color = theme.primary) }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    androidx.compose.foundation.text.selection.SelectionContainer {
+                        Text(audit.take(5000), color = theme.textSecondary, style = MaterialTheme.typography.labelSmall, fontFamily = FontFamily.Monospace)
+                    }
+                }
+            }
+        }
     }
 }
 

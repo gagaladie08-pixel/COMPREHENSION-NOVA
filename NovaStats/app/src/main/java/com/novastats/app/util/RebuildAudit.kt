@@ -14,7 +14,7 @@ import kotlinx.coroutines.withContext
  * Compte les lignes réellement présentes en base AVANT / APRÈS chaque étape destructive du recalcul,
  * et écrit le résultat dans les deux journaux déjà lisibles depuis l'app :
  *  - Réglages → Service & diagnostic → Journal de détection (`DetectionState.log`, persisté) ;
- *  - Réglages → Service & diagnostic → Plantages (`CrashJournal`, survit à la mort du process).
+ *  - Réglages → Service & diagnostic → 🔎 Journal d'audit (`CrashJournal.diag`, trace compacte sans pile).
  *
  * Lecture de l'audit :
  *  - `conf` qui BAISSE  → des écoutes sont supprimées (perte sèche, `scrobbles`).
@@ -104,15 +104,16 @@ object RebuildAudit {
         "écoutes=${c.confirmed}/${c.allScrobbles} · titres=${c.tracks} · artistes=${c.artists}" +
             " · albums=${c.albums} · daily=${c.dailyPlays} · orphelines=${c.orphans}"
 
-    /** Écrit dans les deux journaux ; n'échoue jamais (le diagnostic ne doit pas casser le recalcul). */
+    /**
+     * Écrit dans les deux journaux ; n'échoue jamais (le diagnostic ne doit pas casser le recalcul).
+     *
+     * Le journal d'audit est **séparé** de celui des plantages : ce sont des traces, pas des erreurs.
+     * Avant 0.22.80 elles prenaient la forme `java.lang.RuntimeException: …` dans la liste des plantages,
+     * ce qui faisait croire à des dizaines de fermetures brutales et évincait les vraies traces.
+     */
     fun write(context: Context, line: String) {
         runCatching { DetectionState.log(line) }
-        runCatching {
-            CrashJournal.note(
-                context, "🔎 AUDIT",
-                RuntimeException("${System.currentTimeMillis()} · $line")
-            )
-        }
+        runCatching { CrashJournal.diag(context, "🔎 AUDIT", line) }
     }
 
     /** Comparaison avant / après une opération : ne journalise que s'il y a une variation à signaler. */
