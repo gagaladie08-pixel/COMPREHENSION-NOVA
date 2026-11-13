@@ -137,6 +137,13 @@ class NovaStatsApp : Application(), ImageLoaderFactory {
             }
         )
         manager.createNotificationChannel(
+            NotificationChannel(CHANNEL_ALERT, "🛰️ Détection coupée", NotificationManager.IMPORTANCE_HIGH).apply {
+                description = "Alerte quand le service de détection a été arrêté par le système, avec un bouton pour le relancer"
+                setSound(null, null)
+                enableVibration(false)
+            }
+        )
+        manager.createNotificationChannel(
             NotificationChannel(CHANNEL_REVIEW, "🟡 À vérifier", NotificationManager.IMPORTANCE_LOW).apply {
                 group = CHANNEL_GROUP_NOVA
                 description = "Correspondance musicale à confirmer dans l'Éditeur"
@@ -172,6 +179,7 @@ class NovaStatsApp : Application(), ImageLoaderFactory {
     companion object {
         const val CHANNEL_GROUP_NOVA = "nova_notifications"
         const val CHANNEL_SERVICE = "nova_service"
+        const val CHANNEL_ALERT = "nova_detection_alert"
         const val CHANNEL_REVIEW = "nova_review"
         const val CHANNEL_ACHIEVEMENTS = "nova_achievements_v2"
         const val CHANNEL_WEEKLY_CHARTS = "nova_weekly_charts_v2"

@@ -97,13 +97,34 @@ class NovaKeepAliveService : Service() {
                 .build()
         }
 
-        /** Démarre (ou rafraîchit) le service premier plan. Silencieux si Android refuse (lancement depuis l'arrière-plan). */
+        /** Dernière raison de refus journalisée (évite de spammer le journal à chaque tentative). */
+        private var lastRefusal: String? = null
+        private var lastRefusalAt = 0L
+
+        /**
+         * Démarre (ou rafraîchit) le service premier plan.
+         *
+         * Depuis Android 12, un process en arrière-plan n'a **pas le droit** de démarrer un service premier plan :
+         * l'appel lève `ForegroundServiceStartNotAllowedException`. On ne peut pas le contourner — seul un appui de
+         * l'utilisateur (notification) ou l'ouverture de l'app l'autorise. On journalise donc le refus : sans cette
+         * ligne, impossible de distinguer « service tué » de « service relancé mais refusé ».
+         */
         fun start(context: Context, text: String? = null): Boolean = runCatching {
             val i = Intent(context, NovaKeepAliveService::class.java)
             if (text != null) i.putExtra(EXTRA_TEXT, text)
             ContextCompat.startForegroundService(context, i)
+            lastRefusal = null
             true
-        }.onFailure { Log.w(TAG, "Lancement refusé : ${it.javaClass.simpleName}", it) }.getOrDefault(false)
+        }.onFailure {
+            Log.w(TAG, "Lancement refusé : ${it.javaClass.simpleName}", it)
+            val reason = it.javaClass.simpleName
+            val now = System.currentTimeMillis()
+            if (reason != lastRefusal || now - lastRefusalAt > 60_000L) {
+                lastRefusal = reason
+                lastRefusalAt = now
+                DetectionState.log("⚠️ Service de veille refusé par le système ($reason)")
+            }
+        }.getOrDefault(false)
 
         fun stop(context: Context) = runCatching { context.stopService(Intent(context, NovaKeepAliveService::class.java)) }
     }

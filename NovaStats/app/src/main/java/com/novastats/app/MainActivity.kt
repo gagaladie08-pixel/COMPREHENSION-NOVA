@@ -41,12 +41,36 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        // 📲 Retour au premier plan : mesurer ce qui s'est passé pendant l'absence, AVANT toute relance.
+        runCatching {
+            val health = com.novastats.app.service.ServiceHealth.load(this)
+            val gap = if (health.lastHeartbeat <= 0L) 0L else System.currentTimeMillis() - health.lastHeartbeat
+            com.novastats.app.service.DetectionState.log(
+                if (gap > 120_000L) "📲 Retour au premier plan — dernier signe de vie il y a ${gap / 1000}s"
+                else "📲 Retour au premier plan"
+            )
+        }
         // L'app est visible : on peut toujours (re)lancer le service premier plan et réveiller le listener si besoin
         runCatching { com.novastats.app.service.Watchdog.check(this, "ouverture de l'app", fromForeground = true) }
         // Retour du navigateur après 🌐 : la dernière image téléchargée devient la photo / pochette en attente
         if (UserImages.pending(this) != null) {
             val app = application as NovaStatsApp
             lifecycleScope.launch { runCatching { UserImages.checkDownloaded(app) }.getOrNull()?.let { Toast.makeText(this@MainActivity, it, Toast.LENGTH_LONG).show() } }
+        }
+    }
+
+    /**
+     * 📴 L'app passe en arrière-plan.
+     *
+     * C'est **l'instant exact** où le gel se produit. On programme une sonde à +90 s : elle écrira dans le journal
+     * si le service est encore vivant, figé ou mort. Sans cette trace, un « trou » ne dit pas s'il vient du
+     * système (process gelé) ou de l'app (service arrêté).
+     */
+    override fun onStop() {
+        super.onStop()
+        if (!isFinishing) {
+            runCatching { com.novastats.app.service.DetectionState.log("📴 App en arrière-plan — sonde dans 90 s") }
+            runCatching { com.novastats.app.service.ReviveAlarms.probe(this) }
         }
     }
 

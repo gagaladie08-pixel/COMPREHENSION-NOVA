@@ -117,13 +117,14 @@ fun DetectionHealthScreen(onBack: () -> Unit) {
     val batteryExempt = remember(tick) { Watchdog.isBatteryExempt(context) }
     val heartbeatOk = remember(tick, health.lastHeartbeat) { !health.isStale() }
     val gaps = remember(tick) { ServiceHealth.gapsToday(context) }
+    val freezerOn = remember(tick) { freezerEnabled(context) }
 
     val artUrl by produceState<String?>(initialValue = null) {
         value = runCatching { db.trackDao().topAllTime(1).first().firstOrNull()?.track?.coverUrl }.getOrNull()
     }
 
     /* ---------- Vérifications ---------- */
-    val checks = remember(accessGranted, detection.listenerConnected, detection.mediaSessionAvailable, heartbeatOk, batteryExempt, plays7, health.lastHeartbeat, gaps) {
+    val checks = remember(accessGranted, detection.listenerConnected, detection.mediaSessionAvailable, heartbeatOk, batteryExempt, plays7, health.lastHeartbeat, gaps, freezerOn) {
         listOf(
             HealthCheck(
                 "🔔", "Accès aux notifications", accessGranted,
@@ -165,6 +166,15 @@ fun DetectionHealthScreen(onBack: () -> Unit) {
                         Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:${context.packageName}"))
                     )
                 }
+            ),
+            HealthCheck(
+                "⏸️", "Suspension des apps en cache (Android)", !freezerOn,
+                if (!freezerOn) "La suspension des processus en cache est désactivée : rien ne gèle NovaStats en arrière-plan."
+                else "Android suspend les processus en cache sur ce téléphone. Si le service de veille est tué, plus rien ne tourne : " +
+                    "ni détection, ni alarme. Désactive-le dans Options pour les développeurs → « Suspendre les applications en cache ».",
+                weight = 0,
+                actionLabel = "Ouvrir les options pour les développeurs",
+                action = { openOrToast(context, Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS)) }
             ),
             HealthCheck(
                 "🧊", "Trous de détection aujourd'hui", gaps.count == 0,
@@ -340,6 +350,36 @@ fun DetectionHealthScreen(onBack: () -> Unit) {
                                     }
                                 }
                             }
+                        }
+                    }
+                }
+            }
+
+            /* ---------- 🔬 Comprendre un trou ---------- */
+            Appear(delay = 250) {
+                Column(Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
+                    SectionTitle("🔬 Comprendre un trou")
+                    GlassCard {
+                        Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                "Le journal du service est chronologique. Trois lignes suffisent à savoir ce qui s'est passé " +
+                                    "quand tu quittes l'app :",
+                                color = theme.textSecondary, style = MaterialTheme.typography.bodySmall
+                            )
+                            Text("📴 App en arrière-plan — sonde dans 90 s", color = theme.text, style = MaterialTheme.typography.labelSmall, fontFamily = FontFamily.Monospace)
+                            Text("🧪 Sonde 90 s : service vivant / figé / déconnecté", color = theme.text, style = MaterialTheme.typography.labelSmall, fontFamily = FontFamily.Monospace)
+                            Text("🧊 Trou de Xs non compté / ♻️ Ns récupérées", color = theme.text, style = MaterialTheme.typography.labelSmall, fontFamily = FontFamily.Monospace)
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                "« Sonde : service vivant » puis des trous → le téléphone ne coupe pas le service, c'est le lecteur qui s'arrête. " +
+                                    "« Sonde : figé / déconnecté » → c'est le système (réglages HiOS ci-dessus). " +
+                                    "Aucune ligne de sonde → le process a été tué en moins de 90 s.",
+                                color = theme.textSecondary, style = MaterialTheme.typography.bodySmall
+                            )
+                            if (gaps.count > 0) Text(
+                                "Aujourd'hui : ${gaps.count} gel(s), ${formatGap(gaps.totalMs)} sans détection.",
+                                color = Color(0xFFFFC107), style = MaterialTheme.typography.labelSmall
+                            )
                         }
                     }
                 }
@@ -566,6 +606,14 @@ private fun openPhoneMaster(context: Context) {
     Toast.makeText(context, "Phone Master introuvable : ouvre les infos de l'application à la place.", Toast.LENGTH_LONG).show()
     openOrToast(context, Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}")))
 }
+
+/**
+ * Android peut **suspendre** les processus en cache (« Suspend execution for cached apps », Android 11+).
+ * Réglage : Options pour les développeurs. Valeur : 1 = activé, 0 = désactivé, absent = choix du constructeur.
+ */
+private fun freezerEnabled(context: Context): Boolean = runCatching {
+    Settings.Global.getInt(context.contentResolver, "cached_apps_freezer", 0) == 1
+}.getOrDefault(false)
 
 /** « 6 min 21 s » / « 42 s » pour les trous de détection cumulés. */
 private fun formatGap(ms: Long): String {
