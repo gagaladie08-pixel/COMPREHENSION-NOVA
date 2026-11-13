@@ -1138,6 +1138,7 @@ private fun ServicePage(onOpenHealth: () -> Unit = {}) {
         SectionTitle("🔎 Journal d'audit (diagnostic)")
         NovaCard {
             Column(Modifier.padding(16.dp)) {
+                var audit by remember { mutableStateOf(com.novastats.app.util.CrashJournal.readAudit(context)) }
                 val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
                 Text(
                     "Étapes du recalcul avec le nombre d'écoutes avant/après. **Ce ne sont pas des plantages** : " +
