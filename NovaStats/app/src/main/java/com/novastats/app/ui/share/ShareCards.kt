@@ -20,7 +20,6 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.core.content.FileProvider
 import androidx.core.content.res.ResourcesCompat
 import androidx.core.graphics.drawable.toBitmap
-import coil.ImageLoader
 import coil.request.ImageRequest
 import com.novastats.app.R
 import com.novastats.app.data.repository.RewindData
@@ -1571,7 +1570,8 @@ object ShareCards {
 
     suspend fun loadBitmap(ctx: Context, url: String, size: Int): Bitmap? = runCatching {
         val req = ImageRequest.Builder(ctx).data(url).allowHardware(false).size(size).build()
-        ImageLoader(ctx).execute(req).drawable?.toBitmap()
+        // Loader partagé de l'app (cache persistant des pochettes) plutôt qu'une instance jetable.
+        coil.Coil.imageLoader(ctx).execute(req).drawable?.toBitmap()
     }.getOrNull()
 
     fun writePng(ctx: Context, bmp: Bitmap, name: String): File {

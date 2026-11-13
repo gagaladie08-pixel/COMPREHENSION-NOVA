@@ -6,6 +6,8 @@ import android.app.NotificationChannelGroup
 import android.app.NotificationManager
 import android.media.AudioAttributes
 import android.net.Uri
+import coil.ImageLoader
+import coil.ImageLoaderFactory
 import com.novastats.app.data.api.MetadataEnricher
 import com.novastats.app.data.db.NovaDatabase
 import com.novastats.app.data.repository.AwardsEngine
@@ -25,7 +27,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 /** Point d'entrée : conteneur de dépendances minimal (pas de Hilt pour l'instant — simple et lisible). */
-class NovaStatsApp : Application() {
+class NovaStatsApp : Application(), ImageLoaderFactory {
 
     val database: NovaDatabase by lazy { NovaDatabase.get(this) }
     val settings: SettingsRepository by lazy { SettingsRepository(this) }
@@ -90,6 +92,15 @@ class NovaStatsApp : Application() {
             }.collect { id -> com.novastats.app.ui.theme.IconSwitcher.request(id) }
         }
     }
+
+    /**
+     * 🖼️ Loader d'images unique de l'app (Coil) — voir [com.novastats.app.data.image.ImageCache].
+     *
+     * Sans cette surcharge, Coil utilisait son cache disque par défaut dans `cacheDir` : dès qu'Android ou le
+     * nettoyeur HiOS vidait ce dossier, **toutes les pochettes disparaissaient hors connexion**. Le cache vit
+     * maintenant dans `filesDir`, qui n'est jamais nettoyé automatiquement.
+     */
+    override fun newImageLoader(): ImageLoader = com.novastats.app.data.image.ImageCache.buildLoader(this)
 
     private fun createNotificationChannels() {
         val manager = getSystemService(NotificationManager::class.java)

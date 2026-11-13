@@ -185,10 +185,15 @@ fun CoverArt(url: String?, fallbackText: String, size: Int = 48, circle: Boolean
             .then(if (zoomable && url != null) Modifier.clickable { full = true } else Modifier),
         contentAlignment = Alignment.Center
     ) {
+        // L'initiale est toujours dessinée **derrière** l'image : hors connexion, une pochette pas encore en cache
+        // montre au moins l'initiale au lieu d'un rectangle vide.
+        Text(fallbackText.take(1).uppercase(), color = Color.White, fontWeight = FontWeight.Black, fontSize = (size / 2.2).sp)
         if (url != null) {
-            AsyncImage(model = url, contentDescription = null, modifier = Modifier.fillMaxSize())
-        } else {
-            Text(fallbackText.take(1).uppercase(), color = Color.White, fontWeight = FontWeight.Black, fontSize = (size / 2.2).sp)
+            AsyncImage(
+                model = url, contentDescription = null,
+                modifier = Modifier.fillMaxSize(),
+                contentScale = androidx.compose.ui.layout.ContentScale.Crop
+            )
         }
     }
 }

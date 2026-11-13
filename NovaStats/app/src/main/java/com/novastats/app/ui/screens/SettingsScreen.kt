@@ -760,6 +760,44 @@ private fun DataPage() {
             }
         }
 
+        SectionTitle("🖼️ Pochettes hors connexion")
+        NovaCard {
+            Column(Modifier.padding(16.dp)) {
+                var cacheSize by remember { androidx.compose.runtime.mutableStateOf<Long?>(null) }
+                // Le calcul parcourt le dossier : jamais sur le thread principal.
+                LaunchedEffect(Unit) {
+                    cacheSize = withContext(Dispatchers.IO) { com.novastats.app.data.image.ImageCache.sizeBytes(context) }
+                }
+                Text(
+                    "Les pochettes ne sont pas dans la base : chaque image est téléchargée une fois puis conservée " +
+                        "dans l'app pour être réaffichée sans réseau. Ce cache vit dans les données de l'app (jamais " +
+                        "nettoyées automatiquement), et non dans le dossier « cache » que HiOS / Android vide.",
+                    color = theme.textSecondary, style = MaterialTheme.typography.bodySmall
+                )
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "Taille actuelle : " + (cacheSize?.let { com.novastats.app.data.image.ImageCache.formatSize(it) } ?: "calcul…"),
+                    color = theme.text, style = MaterialTheme.typography.bodyMedium
+                )
+                Spacer(Modifier.height(6.dp))
+                OutlinedButton(
+                    onClick = {
+                        scope.launch {
+                            withContext(Dispatchers.IO) { com.novastats.app.data.image.ImageCache.clear(context) }
+                            cacheSize = withContext(Dispatchers.IO) { com.novastats.app.data.image.ImageCache.sizeBytes(context) }
+                            status = "🖼️ Cache des pochettes vidé — elles se rechargeront à l'affichage"
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text("🧹 Vider le cache des pochettes", color = theme.primary) }
+                Text(
+                    "Une pochette jamais affichée n'existe pas encore hors connexion : c'est la seule limite. " +
+                        "Ouvrir un album une fois (même en wifi) suffit à la garder.",
+                    color = theme.textSecondary, style = MaterialTheme.typography.labelSmall
+                )
+            }
+        }
+
         SectionTitle("🤖 Synchro agent (temporaire)")
         NovaCard {
             Column(Modifier.padding(16.dp)) {
