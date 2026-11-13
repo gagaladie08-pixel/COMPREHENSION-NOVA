@@ -39,8 +39,24 @@ class NovaKeepAliveService : Service() {
         return START_STICKY
     }
 
+    /**
+     * L'utilisateur a balayé l'app des applications récentes.
+     *
+     * C'est **le** scénario « je sors de l'app et plus rien n'est compté » : Android tue alors le process juste
+     * après ce callback. Plutôt que de compter sur `START_STICKY` (recréation à un moment indéterminé, parfois
+     * jamais sur HiOS), on programme un réveil à +2 s qui rebranchera le listener et relancera ce service.
+     */
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        DetectionState.log("App balayée des récents → relance programmée")
+        runCatching { ReviveAlarms.schedule(this, ReviveAlarms.AFTER_SWIPE_MS) }
+            .onFailure { Log.w(TAG, "Réveil post-balayage impossible", it) }
+        super.onTaskRemoved(rootIntent)
+    }
+
     override fun onDestroy() {
         DetectionState.log("Service premier plan arrêté")
+        // Filet de sécurité : si le système ne nous recrée pas, le réveil le fera.
+        runCatching { ReviveAlarms.schedule(this, ReviveAlarms.PERIOD_MS) }
         super.onDestroy()
     }
 

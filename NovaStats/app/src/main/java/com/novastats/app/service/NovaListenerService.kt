@@ -8,6 +8,7 @@ import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
@@ -17,6 +18,7 @@ import com.novastats.app.data.db.entity.NowPlayingEntity
 import com.novastats.app.data.db.entity.ScrobbleEntity
 import com.novastats.app.data.db.entity.ScrobbleStatus
 import com.novastats.app.domain.ReviewRules
+import com.novastats.app.domain.ScrobbleRules
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -53,6 +55,16 @@ class NovaListenerService : NotificationListenerService() {
     private var filterLongTracks = true
     private var activePackage: String? = null
 
+    /* ---- ♻️ Récupération du temps perdu pendant un gel (voir FrozenRecovery) ---- */
+    /** Le repère de gel n'est évalué qu'une fois par connexion du listener. */
+    private var recoveryChecked = false
+    private var pendingRecoveryMs = 0L
+    private var pendingRecoveryKey: ScrobbleTracker.TrackKey? = null
+
+    /* ---- 💾 Écritures allégées de now_playing ---- */
+    private var lastNowPlayingWrite = 0L
+    private var lastNowPlayingSig: String? = null
+
     private val app get() = application as NovaStatsApp
     private lateinit var sessionManager: MediaSessionManager
     private val component by lazy { ComponentName(this, NovaListenerService::class.java) }
@@ -87,6 +99,10 @@ class NovaListenerService : NotificationListenerService() {
         DetectionState.log("Accès aux notifications : connecté")
         // Service premier plan compagnon : empêche le gel du process quand l'app n'est plus à l'écran
         NovaKeepAliveService.start(this)
+        // Nouvelle connexion : on retentera une récupération du temps perdu au premier titre vu
+        recoveryChecked = false
+        pendingRecoveryMs = 0L
+        pendingRecoveryKey = null
         runCatching {
             sessionManager.addOnActiveSessionsChangedListener(sessionsListener, component, mainHandler)
             DetectionState.mediaSessionAvailable(true)
@@ -225,6 +241,8 @@ class NovaListenerService : NotificationListenerService() {
                 albumArtist = metadata.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST)
             )
             val position = realPosition(state)
+            // ♻️ Premier titre vu après une reconnexion : y a-t-il eu un gel récupérable ?
+            if (!recoveryChecked && isPlaying) evaluateFrozenRecovery(key, c.packageName, position)
             if (tracker.current?.key != key) {
                 DetectionState.lastTrack(key.display)
                 DetectionState.log("▶ ${key.display} [${c.packageName}] ${stateName(state)}")
@@ -232,10 +250,46 @@ class NovaListenerService : NotificationListenerService() {
             // onTrackChanged gère aussi le même titre (mise à jour de position + détection de loop)
             val events = tracker.onTrackChanged(key, isPlaying, position, source = "MEDIA_SESSION") +
                 tracker.onPlaybackStateChanged(isPlaying, position)
+            applyPendingRecovery()
             handle(events)
         } catch (t: Throwable) {
             Log.e(tag, "onSession", t)
             DetectionState.error(t)
+        }
+    }
+
+    /**
+     * ♻️ Compare la position actuelle du lecteur au dernier repère laissé par le service (voir [FrozenRecovery]).
+     * Un crédit n'est retenu que si le titre, l'artiste, le lecteur et l'avancée de position concordent.
+     */
+    private fun evaluateFrozenRecovery(key: ScrobbleTracker.TrackKey, sourceApp: String, positionMs: Long?) {
+        recoveryChecked = true
+        val mark = FrozenRecovery.load(this) ?: return
+        val decision = FrozenRecovery.evaluate(
+            mark = mark, title = key.title, artist = key.artist, sourceApp = sourceApp,
+            positionMs = positionMs, durationMs = key.durationMs, nowElapsed = SystemClock.elapsedRealtime()
+        )
+        if (!decision.recovered) {
+            if (decision.gapMs >= ScrobbleRules.FREEZE_GAP_MS) {
+                DetectionState.log("🧊 Trou de ${decision.gapMs / 1000}s non récupérable : ${decision.reason}")
+            }
+            return
+        }
+        pendingRecoveryMs = decision.creditMs
+        pendingRecoveryKey = key
+        DetectionState.log("♻️ Gel de ${decision.gapMs / 1000}s — ${decision.creditMs / 1000}s récupérables (${decision.reason})")
+    }
+
+    /** Crédite le temps reconstitué à l'écoute qui vient de démarrer, une seule fois. */
+    private fun applyPendingRecovery() {
+        val expected = pendingRecoveryKey ?: return
+        val credit = pendingRecoveryMs
+        pendingRecoveryKey = null
+        pendingRecoveryMs = 0L
+        val cur = tracker.current ?: return
+        if (cur.key != expected) return
+        if (credit > 0L && tracker.creditRecovered(credit) > 0L) {
+            DetectionState.log("♻️ ${credit / 1000}s récupérées (le lecteur a continué pendant le gel)")
         }
     }
 
@@ -325,7 +379,21 @@ class NovaListenerService : NotificationListenerService() {
                         isPlaying = cur.playingSince != null, sourceApp = cur.key.sourceApp,
                         scrobbleStatus = if (cur.isValidated) "VALIDATED" else "PENDING"
                     )
-                    scope.launch(Dispatchers.Main.immediate) { runCatching { persistNowPlaying(snap) }.onFailure { e -> DetectionState.error(e) } }
+                    // ♻️ Repère laissé avant un éventuel gel : titre + position réelle (écrit au plus toutes les 5 s)
+                    FrozenRecovery.mark(
+                        this@NovaListenerService, cur.key.title, cur.key.artist, cur.key.sourceApp,
+                        snap.positionMs, cur.startedAt
+                    )
+                    // Allègement : on n'écrit en base que si quelque chose change, ou toutes les 2 s pour la progression.
+                    // L'ancien upsert chaque seconde réveillait Room en permanence — du travail que le tueur de mémoire adore.
+                    val elapsed = SystemClock.elapsedRealtime()
+                    val sig = "${cur.key}|${snap.scrobbleStatus}|${snap.isPlaying}"
+                    val periodicDue = snap.isPlaying && elapsed - lastNowPlayingWrite >= NOW_PLAYING_EVERY_MS
+                    if (sig != lastNowPlayingSig || periodicDue) {
+                        lastNowPlayingSig = sig
+                        lastNowPlayingWrite = elapsed
+                        scope.launch(Dispatchers.Main.immediate) { runCatching { persistNowPlaying(snap) }.onFailure { e -> DetectionState.error(e) } }
+                    }
                 }
             }
         }
@@ -359,7 +427,18 @@ class NovaListenerService : NotificationListenerService() {
                             app.database.nowPlayingDao().upsert(NowPlayingEntity(scrobbleStatus = "IDLE"))
                         }
                     }
-                    is ScrobbleTracker.Event.Gap -> DetectionState.log("🧊 Trou de ${e.gapMs / 1000}s non compté (service gelé / déconnecté) : ${e.session.key.display}")
+                    is ScrobbleTracker.Event.Gap -> {
+                        ServiceHealth.recordGap(this@NovaListenerService, e.gapMs)
+                        if (e.recoveredMs > 0L) {
+                            val lost = (e.gapMs - e.recoveredMs) / 1000
+                            DetectionState.log(
+                                "🧊 Trou de ${e.gapMs / 1000}s : ${e.recoveredMs / 1000}s récupérées (position du lecteur), " +
+                                    "${if (lost > 0) "$lost s perdues" else "rien de perdu"} : ${e.session.key.display}"
+                            )
+                        } else {
+                            DetectionState.log("🧊 Trou de ${e.gapMs / 1000}s non compté (service gelé / déconnecté) : ${e.session.key.display}")
+                        }
+                    }
                     ScrobbleTracker.Event.None -> Unit
                 }
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
@@ -446,7 +525,7 @@ class NovaListenerService : NotificationListenerService() {
 
     /**
      * Recalcul des stats **regroupé** : plusieurs écoutes qui se terminent à quelques secondes d'intervalle
-     * (fin de morceau + dégel, rafale d'événements…) ne déclenchent qu'un seul recalcul, 5 s après la dernière.
+     * (fin de morceau + dégel, rafale d'événements…) ne déclenchent qu'un seul recalcul, 12 s après la dernière.
      * Le recalcul complet par écoute était la principale charge CPU du service en arrière-plan.
      */
     private fun scheduleRebuild() {
@@ -456,7 +535,7 @@ class NovaListenerService : NotificationListenerService() {
         // Le recalcul survit à la destruction/recréation du service : sinon la clôture finale pouvait écrire
         // l'écoute puis annuler le seul recalcul avec scope.cancel(), laissant l'interface dérivée périmée.
         rebuildJob = application.launchIoTask {
-            delay(5_000)
+            delay(REBUILD_DEBOUNCE_MS)
             try {
                 val news = application.rebuilder.rebuildAll(fullBillboard = false)
                 com.novastats.app.util.runCatchingCancellable { AchievementNotifier.notify(context, news) }
@@ -473,6 +552,15 @@ class NovaListenerService : NotificationListenerService() {
     }
 
     companion object {
+        /**
+         * Écriture de la ligne « en cours de lecture » au plus toutes les 2 s, et **uniquement en lecture** :
+         * en pause, la ligne ne change plus, donc plus aucune écriture Room (l'app peut dormir).
+         */
+        private const val NOW_PLAYING_EVERY_MS = 2_000L
+
+        /** Regroupement des recalculs : un cycle complet par rafale d'écoutes, pas un par écoute. */
+        private const val REBUILD_DEBOUNCE_MS = 12_000L
+
         /** L'utilisateur a-t-il accordé l'accès aux notifications à NovaStats ? */
         fun isEnabled(context: Context): Boolean {
             val flat = Settings.Secure.getString(context.contentResolver, "enabled_notification_listeners") ?: return false

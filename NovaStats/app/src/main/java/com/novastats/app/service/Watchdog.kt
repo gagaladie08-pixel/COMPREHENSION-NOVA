@@ -49,8 +49,8 @@ object Watchdog {
         )
     }
 
-    fun isBatteryExempt(context: Context): Boolean =
-        runCatching { context.getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(context.packageName) }.getOrDefault(false)
+    fun isBatteryExempt(context: Context, packageName: String = context.packageName): Boolean =
+        runCatching { context.getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(packageName) }.getOrDefault(false)
 
     /**
      * Vérification + relance si nécessaire. Retourne true si une relance a été tentée.
@@ -61,6 +61,8 @@ object Watchdog {
         if (!st.permission) return false
         // Toujours s'assurer que le service premier plan tourne (il est inoffensif s'il tourne déjà)
         NovaKeepAliveService.start(context)
+        // Et que la chaîne de réveils n'a pas été perdue (mise à jour système, nettoyage HiOS…).
+        if (fromForeground) ReviveAlarms.chain(context)
         if (!st.asleep) return false
         revive(context, "$reason · ${if (!st.connected) "listener déconnecté" else "pas de battement depuis ${st.heartbeatAgeMs / 1000}s"}")
         return true
@@ -84,9 +86,14 @@ object Watchdog {
     fun schedule(context: Context) {
         val request = PeriodicWorkRequestBuilder<WatchdogWorker>(15, TimeUnit.MINUTES).build()
         WorkManager.getInstance(context).enqueueUniquePeriodicWork(UNIQUE, ExistingPeriodicWorkPolicy.KEEP, request)
+        // WorkManager est différé en veille : on double avec une alarme qui traverse Doze.
+        ReviveAlarms.chain(context)
     }
 
-    fun cancel(context: Context) = WorkManager.getInstance(context).cancelUniqueWork(UNIQUE)
+    fun cancel(context: Context) {
+        WorkManager.getInstance(context).cancelUniqueWork(UNIQUE)
+        ReviveAlarms.cancel(context)
+    }
 }
 
 class WatchdogWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {

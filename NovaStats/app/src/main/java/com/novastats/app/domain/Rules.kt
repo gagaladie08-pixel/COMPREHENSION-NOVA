@@ -566,6 +566,19 @@ object ScrobbleRules {
 
     /** Anti-gel : si le service n'a reçu aucun tick / événement pendant plus de ce délai, le temps intermédiaire n'est PAS compté. */
     const val FREEZE_GAP_MS = 8_000L
+
+    /**
+     * ♻️ Récupération après gel : au-delà de ce trou, on ne tente plus de reconstituer le temps perdu
+     * (lecteur probablement arrêté, ou téléphone éteint : la position ne serait plus fiable).
+     */
+    const val RECOVER_MAX_GAP_MS = 15 * 60 * 1000L
+
+    /**
+     * Part minimale de la position réelle qui doit avoir avancé pendant le trou pour croire à une lecture continue.
+     * En dessous, le lecteur a très probablement sauté des titres qu'on n'a pas vus : on ne récupère rien.
+     */
+    const val RECOVER_MIN_RATIO = 0.7
+
     /** Marge au-dessus de la durée du morceau (crossfade, latence) pour le plafond du temps écouté. */
     const val DURATION_MARGIN_MS = 5_000L
     /** Marge au-dessus de l'avancée réelle de position (lecteur) pour le plafond du temps écouté. */

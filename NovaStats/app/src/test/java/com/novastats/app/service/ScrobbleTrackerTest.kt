@@ -150,4 +150,33 @@ class ScrobbleTrackerTest {
         for (i in 1..15) { now += 1_000; tracker.onTick(positionMs = 20_000 + i * 1_000L) }
         assertTrue(tracker.current!!.playingSince != null)
     }
+
+    @Test
+    fun `gel - le temps est recupere quand la position du lecteur avance`() {
+        var pos = 0L
+        tracker.onTrackChanged(a, isPlaying = true, positionMs = pos, source = "MEDIA_SESSION")
+        // 20 s de lecture normale, position du lecteur synchronisée chaque seconde
+        repeat(20) { now += 1_000; pos += 1_000; tracker.onTick(pos) }
+        // Gel de 60 s : aucun tick, mais le lecteur a continué de jouer
+        now += 60_000; pos += 60_000
+        val ev = tracker.onTick(pos)
+        val gap = ev.filterIsInstance<Event.Gap>().single()
+        assertEquals(60_000L, gap.gapMs)
+        assertEquals(60_000L, gap.recoveredMs)
+        // 60 s récupérées + 20 s déjà comptées
+        assertEquals(80_000L, tracker.current!!.listenedMs(now))
+    }
+
+    @Test
+    fun `gel - rien n_est recupere si le lecteur a saute des titres`() {
+        var pos = 0L
+        tracker.onTrackChanged(a, isPlaying = true, positionMs = pos, source = "MEDIA_SESSION")
+        repeat(20) { now += 1_000; pos += 1_000; tracker.onTick(pos) }
+        now += 60_000
+        pos += 5_000 // la position n'a presque pas bougé : le lecteur a enchaîné d'autres titres
+        val ev = tracker.onTick(pos)
+        val gap = ev.filterIsInstance<Event.Gap>().single()
+        assertEquals(0L, gap.recoveredMs)
+        assertEquals(20_000L, tracker.current!!.listenedMs(now))
+    }
 }

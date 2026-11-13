@@ -39,8 +39,8 @@ android {
         applicationId = "com.novastats.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 137
-        versionName = "0.22.76"
+        versionCode = 138
+        versionName = "0.22.77"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 

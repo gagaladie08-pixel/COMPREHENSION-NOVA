@@ -116,19 +116,20 @@ fun DetectionHealthScreen(onBack: () -> Unit) {
     val accessGranted = remember(tick) { NovaListenerService.isEnabled(context) }
     val batteryExempt = remember(tick) { Watchdog.isBatteryExempt(context) }
     val heartbeatOk = remember(tick, health.lastHeartbeat) { !health.isStale() }
+    val gaps = remember(tick) { ServiceHealth.gapsToday(context) }
 
     val artUrl by produceState<String?>(initialValue = null) {
         value = runCatching { db.trackDao().topAllTime(1).first().firstOrNull()?.track?.coverUrl }.getOrNull()
     }
 
     /* ---------- Vérifications ---------- */
-    val checks = remember(accessGranted, detection.listenerConnected, detection.mediaSessionAvailable, heartbeatOk, batteryExempt, plays7, health.lastHeartbeat) {
+    val checks = remember(accessGranted, detection.listenerConnected, detection.mediaSessionAvailable, heartbeatOk, batteryExempt, plays7, health.lastHeartbeat, gaps) {
         listOf(
             HealthCheck(
                 "🔔", "Accès aux notifications", accessGranted,
                 if (accessGranted) "NovaStats est autorisé à lire les notifications : c'est la porte d'entrée de la détection."
                 else "Sans cet accès, NovaStats ne voit rien. À activer en priorité.",
-                weight = 30,
+                weight = 25,
                 actionLabel = "Ouvrir l'accès aux notifications",
                 action = { openOrToast(context, Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)) }
             ),
@@ -150,7 +151,7 @@ fun DetectionHealthScreen(onBack: () -> Unit) {
                 "💓", "Signe de vie du service", heartbeatOk,
                 if (heartbeatOk) "Dernier battement de cœur ${ServiceHealth.ago(health.lastHeartbeat)}."
                 else "Aucun battement depuis ${ServiceHealth.ago(health.lastHeartbeat)} : le service est endormi ou tué par le système.",
-                weight = 20
+                weight = 15
             ),
             HealthCheck(
                 "🔋", "Optimisation de la batterie", batteryExempt,
@@ -164,6 +165,13 @@ fun DetectionHealthScreen(onBack: () -> Unit) {
                         Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:${context.packageName}"))
                     )
                 }
+            ),
+            HealthCheck(
+                "🧊", "Trous de détection aujourd'hui", gaps.count == 0,
+                if (gaps.count == 0) "Aucun gel du service détecté depuis ce matin : la détection n'a pas été interrompue."
+                else "${gaps.count} gel(s) du service aujourd'hui, soit ${formatGap(gaps.totalMs)} sans détection. " +
+                    "Le temps récupérable l'est automatiquement ; le reste dépend des réglages du téléphone.",
+                weight = 10
             ),
             HealthCheck(
                 "📈", "Activité récente", plays7 > 0,
@@ -260,7 +268,7 @@ fun DetectionHealthScreen(onBack: () -> Unit) {
             /* ---------- Vérifications ---------- */
             Appear(delay = 160) {
                 Column(Modifier.padding(horizontal = 16.dp, vertical = 14.dp)) {
-                    SectionTitle("🔍 Les 6 vérifications")
+                    SectionTitle("🔍 Les ${checks.size} vérifications")
                     GlassCard {
                         Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
                             checks.forEach { c ->
@@ -289,6 +297,46 @@ fun DetectionHealthScreen(onBack: () -> Unit) {
                                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                                         Text(appLabel(context, s.name), color = theme.text, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
                                         Text(formatCount(s.plays), color = theme.primary, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.bodyMedium)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            /* ---------- 🎧 Protéger le lecteur ---------- */
+            if (detection.activeSessions.isNotEmpty()) {
+                Appear(delay = 240) {
+                    Column(Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
+                        SectionTitle("🎧 Protéger ton lecteur aussi")
+                        GlassCard {
+                            Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Text(
+                                    "Si HiOS gèle ton application de musique, elle ne publie plus de titre : NovaStats ne peut rien voir, " +
+                                        "même s'il tourne parfaitement. Exempte le lecteur de l'optimisation batterie, comme NovaStats.",
+                                    color = theme.textSecondary, style = MaterialTheme.typography.bodySmall
+                                )
+                                detection.activeSessions.forEach { pkg ->
+                                    val exempt = remember(tick, pkg) { Watchdog.isBatteryExempt(context, pkg) }
+                                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                        Text(
+                                            appLabel(context, pkg), color = theme.text,
+                                            style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f)
+                                        )
+                                        if (exempt) {
+                                            Text("✅ protégé", color = Color(0xFF4ADE80), style = MaterialTheme.typography.labelSmall)
+                                        } else {
+                                            TextButton(onClick = {
+                                                openOrToast(
+                                                    context,
+                                                    Intent(
+                                                        Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                                                        Uri.parse("package:$pkg")
+                                                    )
+                                                )
+                                            }) { Text("Protéger", color = theme.primary, style = MaterialTheme.typography.labelSmall) }
+                                        }
                                     }
                                 }
                             }
@@ -517,6 +565,19 @@ private fun openPhoneMaster(context: Context) {
     }
     Toast.makeText(context, "Phone Master introuvable : ouvre les infos de l'application à la place.", Toast.LENGTH_LONG).show()
     openOrToast(context, Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}")))
+}
+
+/** « 6 min 21 s » / « 42 s » pour les trous de détection cumulés. */
+private fun formatGap(ms: Long): String {
+    val total = (ms / 1000).coerceAtLeast(0)
+    val h = total / 3600
+    val m = (total % 3600) / 60
+    val sec = total % 60
+    return when {
+        h > 0 -> "$h h ${m.toString().padStart(2, '0')} min"
+        m > 0 -> "$m min ${sec.toString().padStart(2, '0')} s"
+        else -> "$sec s"
+    }
 }
 
 /** Nom lisible d'un package source (« com.spotify.music » → « Spotify »). */

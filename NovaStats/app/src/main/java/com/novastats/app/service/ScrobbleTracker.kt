@@ -95,8 +95,12 @@ class ScrobbleTracker(
         data class Ended(val session: Session, val listenedMs: Long, val wasValidated: Boolean) : Event
         /** Une nouvelle écoute démarre (affichage "En cours de lecture"). */
         data class Started(val session: Session) : Event
-        /** Trou temporel détecté (process gelé / listener déconnecté) : le temps [gapMs] n'a pas été compté. */
-        data class Gap(val gapMs: Long, val session: Session) : Event
+        /**
+         * Trou temporel détecté (process gelé / listener déconnecté).
+         * [gapMs] = durée du trou ; [recoveredMs] = part récupérée grâce à la position réelle du lecteur
+         * (0 = le trou n'a pas pu être reconstitué). Le temps perdu vaut `gapMs - recoveredMs`.
+         */
+        data class Gap(val gapMs: Long, val session: Session, val recoveredMs: Long = 0L) : Event
         /** Rien à faire. */
         data object None : Event
     }
@@ -113,7 +117,7 @@ class ScrobbleTracker(
     fun onTrackChanged(key: TrackKey, isPlaying: Boolean, positionMs: Long? = null, source: String): List<Event> {
         val now = clock()
         val events = mutableListOf<Event>()
-        events += syncClock(now)
+        events += syncClock(now, positionMs)
         val cur = current
         if (cur != null && cur.key == key) {
             // Même titre : détecter le loop (retour en début alors qu'on était avancé)
@@ -137,7 +141,7 @@ class ScrobbleTracker(
     /** Appelé quand l'état lecture/pause change. */
     fun onPlaybackStateChanged(isPlaying: Boolean, positionMs: Long? = null): List<Event> {
         val now = clock()
-        val gap = syncClock(now)
+        val gap = syncClock(now, positionMs)
         val cur = current ?: return gap
         cur.observePosition(positionMs, now)
         return gap + if (isPlaying) resume(cur, now) else pause(cur, now)
@@ -150,7 +154,7 @@ class ScrobbleTracker(
     fun onTick(positionMs: Long? = null): List<Event> {
         val now = clock()
         val events = mutableListOf<Event>()
-        events += syncClock(now)
+        events += syncClock(now, positionMs)
         val cur = current ?: return events
         if (positionMs != null && positionMs >= 0 && cur.positionKnown) {
             if (cur.playingSince != null && positionMs <= cur.maxPositionMs && now - cur.positionAdvancedAt > ScrobbleRules.POSITION_MARGIN_MS) {
@@ -187,7 +191,7 @@ class ScrobbleTracker(
      * une lecture, le temps du trou est retiré (on compte jusqu'au dernier signe de vie, puis on repart de maintenant).
      * Un trou ≥ pause longue clôture l'écoute (le lecteur a très probablement enchaîné d'autres titres sans qu'on le voie).
      */
-    private fun syncClock(now: Long): List<Event> {
+    private fun syncClock(now: Long, positionMs: Long? = null): List<Event> {
         val last = lastSeenAt
         lastSeenAt = now
         val cur = current ?: return emptyList()
@@ -197,7 +201,9 @@ class ScrobbleTracker(
         val since = cur.playingSince ?: return emptyList()
         // Compter seulement jusqu'au dernier signe de vie
         cur.accumulatedMs += (last - since).coerceAtLeast(0L)
-        val events = mutableListOf<Event>(Event.Gap(gap, cur))
+        // ♻️ Le lecteur a peut-être continué pendant le gel : sa position le prouve (ou pas).
+        val recovered = recoverDuringGap(cur, gap, positionMs)
+        val events = mutableListOf<Event>(Event.Gap(gap, cur, recovered))
         if (gap >= ScrobbleRules.LONG_PAUSE_MS) {
             cur.playingSince = null
             cur.pausedAt = last
@@ -206,6 +212,43 @@ class ScrobbleTracker(
             cur.playingSince = now
         }
         return events
+    }
+
+    /**
+     * ♻️ Gel court / moyen : le lecteur a continué de jouer pendant que le service était figé.
+     * Sa position réelle a avancé d'au moins [ScrobbleRules.RECOVER_MIN_RATIO] du trou → on crédite ce temps
+     * au lieu de le jeter. Sans position (lecteur muet), ou si la position n'a pas suivi, on ne crédite rien.
+     */
+    private fun recoverDuringGap(cur: Session, gap: Long, positionMs: Long?): Long {
+        if (gap > ScrobbleRules.RECOVER_MAX_GAP_MS) return 0L
+        val pos = positionMs ?: return 0L
+        if (cur.lastPositionAt <= 0L) return 0L
+        val advanced = pos - cur.lastPositionMs
+        if (advanced <= 0L) return 0L
+        if (advanced < (gap * ScrobbleRules.RECOVER_MIN_RATIO).toLong()) return 0L
+        var credit = minOf(gap, advanced)
+        cur.key.durationMs?.takeIf { it > 0L }?.let { duration ->
+            val remaining = duration - cur.lastPositionMs
+            if (remaining <= 0L) return 0L
+            credit = minOf(credit, remaining)
+        }
+        if (credit <= 0L) return 0L
+        creditRecovered(credit)
+        return credit
+    }
+
+    /**
+     * Crédite un temps écouté reconstitué (après un gel du process) à l'écoute en cours.
+     *
+     * La position de départ est reculée d'autant : sinon le plafond par avancée réelle
+     * (`maxPositionMs - startPositionMs`) annulerait immédiatement le crédit.
+     */
+    fun creditRecovered(ms: Long): Long {
+        if (ms <= 0L) return 0L
+        val cur = current ?: return 0L
+        cur.accumulatedMs += ms
+        if (cur.positionKnown) cur.startPositionMs = (cur.startPositionMs - ms).coerceAtLeast(0L)
+        return ms
     }
 
     private fun resume(cur: Session, now: Long): List<Event> {

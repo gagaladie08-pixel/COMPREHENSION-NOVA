@@ -198,6 +198,12 @@
             android:enabled="true"
             android:exported="false" />
 
+        <!-- Réveils de secours : relance après balayage des récents et contrôle périodique hors Doze -->
+        <receiver
+            android:name=".service.ReviveReceiver"
+            android:enabled="true"
+            android:exported="false" />
+
         <!-- Relance auto au redémarrage du téléphone -->
         <receiver
             android:name=".service.BootReceiver"

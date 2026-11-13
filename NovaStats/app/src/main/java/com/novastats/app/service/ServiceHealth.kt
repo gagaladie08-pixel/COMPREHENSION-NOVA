@@ -20,6 +20,9 @@ object ServiceHealth {
     private const val K_LAST_RESTART = "last_restart"
     private const val K_LAST_RESTART_REASON = "last_restart_reason"
     private const val K_LOG = "log"
+    private const val K_GAP_DAY = "gap_day"
+    private const val K_GAP_COUNT = "gap_count"
+    private const val K_GAP_MS = "gap_ms"
     private const val LOG_SEP = "\u0001"
     private const val LOG_MAX = 60
 
@@ -37,6 +40,9 @@ object ServiceHealth {
     ) {
         fun isStale(now: Long = System.currentTimeMillis()) = lastHeartbeat <= 0L || now - lastHeartbeat > STALE_MS
     }
+
+    /** Trous de détection comptés sur la journée courante (remis à zéro chaque jour). */
+    data class Gaps(val count: Int = 0, val totalMs: Long = 0)
 
     private val _state = MutableStateFlow(Snapshot())
     val state: StateFlow<Snapshot> = _state
@@ -75,6 +81,27 @@ object ServiceHealth {
         val n = prefs(context).getInt(K_RESTARTS, 0) + 1
         prefs(context).edit().putInt(K_RESTARTS, n).putLong(K_LAST_RESTART, now).putString(K_LAST_RESTART_REASON, reason).apply()
         _state.value = _state.value.copy(restarts = n, lastRestart = now, lastRestartReason = reason)
+    }
+
+    /**
+     * 🧊 Comptabilise un trou de détection (gel du process / listener déconnecté).
+     * Le compteur est journalier : c'est le seul moyen de savoir si un réglage constructeur
+     * a réellement supprimé les gels, sans avoir à relire le journal ligne par ligne.
+     */
+    fun recordGap(context: Context, gapMs: Long) {
+        val p = prefs(context)
+        val day = System.currentTimeMillis() / 86_400_000L
+        val sameDay = p.getLong(K_GAP_DAY, -1L) == day
+        val count = if (sameDay) p.getInt(K_GAP_COUNT, 0) + 1 else 1
+        val total = (if (sameDay) p.getLong(K_GAP_MS, 0L) else 0L) + gapMs.coerceAtLeast(0L)
+        p.edit().putLong(K_GAP_DAY, day).putInt(K_GAP_COUNT, count).putLong(K_GAP_MS, total).apply()
+    }
+
+    /** Trous comptés aujourd'hui (0 / 0 si rien n'a encore été enregistré ce jour). */
+    fun gapsToday(context: Context): Gaps {
+        val p = prefs(context)
+        if (p.getLong(K_GAP_DAY, -1L) != System.currentTimeMillis() / 86_400_000L) return Gaps()
+        return Gaps(p.getInt(K_GAP_COUNT, 0), p.getLong(K_GAP_MS, 0L))
     }
 
     fun persistedLog(context: Context): List<String> =
