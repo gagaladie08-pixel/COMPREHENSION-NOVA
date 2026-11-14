@@ -44,7 +44,9 @@ object ReviveAlarms {
     /** Après une sortie de l'app : sonde de diagnostic. */
     const val AFTER_BACKGROUND_MS = 90_000L
 
-    private const val REQUEST_CODE = 7331
+    /** Codes distincts : sinon, rouvrir l'app (qui reprogramme la chaîne) annulait la sonde de 90 s. */
+    private const val RC_CHAIN = 7331
+    private const val RC_PROBE = 7332
 
     fun schedule(context: Context, delayMs: Long = PERIOD_MS, probe: Boolean = false) {
         val am = runCatching { context.getSystemService(AlarmManager::class.java) }.getOrNull() ?: return
@@ -57,7 +59,9 @@ object ReviveAlarms {
     fun probe(context: Context) = schedule(context, AFTER_BACKGROUND_MS, probe = true)
 
     fun cancel(context: Context) {
-        runCatching { context.getSystemService(AlarmManager::class.java)?.cancel(pendingIntent(context, false)) }
+        val am = runCatching { context.getSystemService(AlarmManager::class.java) }.getOrNull() ?: return
+        runCatching { am.cancel(pendingIntent(context, false)) }
+        runCatching { am.cancel(pendingIntent(context, true)) }
     }
 
     /** Réveil suivant : à appeler après chaque contrôle pour entretenir la chaîne. */
@@ -69,7 +73,7 @@ object ReviveAlarms {
             .putExtra(EXTRA_PROBE, probe)
         return PendingIntent.getBroadcast(
             context,
-            REQUEST_CODE,
+            if (probe) RC_PROBE else RC_CHAIN,
             intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
@@ -109,6 +113,16 @@ class ReviveReceiver : BroadcastReceiver() {
         // Filet : si le listener est vivant mais que le service premier plan a été tué, on le relance.
         runCatching { NovaKeepAliveService.start(app) }
         val status = runCatching { Watchdog.status(app) }.getOrNull()
+
+        // 🧾 Trace systématique : c'est elle qui prouve que l'alarme a bien été reçue (ou pas du tout).
+        if (status != null) {
+            com.novastats.app.util.CrashJournal.diag(
+                app, "⏰ RÉVEIL",
+                "${if (probe) "sonde 90s" else "périodique"} · connecté=${status.connected} · " +
+                    "battement=${if (gapSec >= 0) "${gapSec}s" else "jamais"} · permission=${status.permission} · " +
+                    "batterie_exempt=${status.batteryExempt} · notifs=${NotificationAccess.canPost(app)}"
+            )
+        }
 
         when {
             status == null -> Unit

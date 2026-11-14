@@ -100,6 +100,15 @@ object CrashJournal {
     fun read(ctx: Context): String = runCatching { file(ctx).takeIf { it.exists() }?.readText() }.getOrNull().orEmpty()
     fun clear(ctx: Context) { runCatching { file(ctx).delete() } }
 
+    /** Dernières lignes du journal d'audit contenant [tag] (les plus récentes d'abord), pour l'écran de diagnostic. */
+    fun auditLines(ctx: Context, tag: String, limit: Int = 6): List<String> =
+        readAudit(ctx)
+            .split(SEPARATOR)
+            .drop(1)
+            .filter { it.contains(tag) }
+            .take(limit)
+            .map { block -> block.lines().filter { it.isNotBlank() }.joinToString(" · ").take(220) }
+
     fun readAudit(ctx: Context): String =
         runCatching { File(ctx.applicationContext.filesDir, AUDIT_FILE).takeIf { it.exists() }?.readText() }.getOrNull().orEmpty()
 

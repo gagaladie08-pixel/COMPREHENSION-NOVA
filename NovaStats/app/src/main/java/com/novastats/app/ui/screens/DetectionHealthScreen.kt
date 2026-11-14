@@ -355,6 +355,74 @@ fun DetectionHealthScreen(onBack: () -> Unit) {
                 }
             }
 
+            /* ---------- 🛰️ Surveillance en arrière-plan ---------- */
+            Appear(delay = 245) {
+                Column(Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
+                    SectionTitle("🛰️ Surveillance en arrière-plan")
+                    GlassCard {
+                        Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            val alarms = remember(tick) { com.novastats.app.util.CrashJournal.auditLines(context, "⏰ RÉVEIL", 4) }
+                            val alerts = remember(tick) { com.novastats.app.util.CrashJournal.auditLines(context, "📣 ALERTE", 3) }
+                            val veilVisible = remember(tick) { keepAliveNotificationVisible(context) }
+
+                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    if (veilVisible) "🟢 Notification « NovaStats veille » affichée"
+                                    else "🔴 Notification « NovaStats veille » absente",
+                                    color = if (veilVisible) Color(0xFF4ADE80) else Color(0xFFFF5A5A),
+                                    style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                            Text(
+                                if (veilVisible) "Tant qu'elle est là, le process est protégé du gel. Ne la balaie pas."
+                                else "Sans elle, le système peut geler la détection à tout moment : ouvre l'app, puis appuie sur « Relancer le service » ci-dessus.",
+                                color = theme.textSecondary, style = MaterialTheme.typography.labelSmall
+                            )
+
+                            Spacer(Modifier.height(2.dp))
+                            Text("Réveils reçus (journal d'audit)", color = theme.text, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
+                            if (alarms.isEmpty()) Text(
+                                "Aucun. Les alarmes de secours n'ont pas encore été reçues, ou le système les bloque (HiOS peut les suspendre).",
+                                color = theme.textSecondary, style = MaterialTheme.typography.labelSmall
+                            ) else alarms.forEach {
+                                Text(it, color = theme.textSecondary, style = MaterialTheme.typography.labelSmall, fontFamily = FontFamily.Monospace)
+                            }
+
+                            if (alerts.isNotEmpty()) {
+                                Spacer(Modifier.height(2.dp))
+                                Text("Notification de relance", color = theme.text, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
+                                alerts.forEach {
+                                    Text(it, color = theme.textSecondary, style = MaterialTheme.typography.labelSmall, fontFamily = FontFamily.Monospace)
+                                }
+                            }
+
+                            Spacer(Modifier.height(4.dp))
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Button(
+                                    onClick = { com.novastats.app.service.DetectionAlert.notify(context, "Test manuel depuis l'écran de santé.", force = true) },
+                                    modifier = Modifier.weight(1f),
+                                    colors = ButtonDefaults.buttonColors(containerColor = theme.surface, contentColor = theme.text)
+                                ) { Text("📣 Tester", style = MaterialTheme.typography.labelSmall) }
+                                Button(
+                                    onClick = {
+                                        com.novastats.app.service.ReviveAlarms.probe(context)
+                                        com.novastats.app.service.DetectionState.log("🧪 Sonde demandée à la main (90 s)")
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                    colors = ButtonDefaults.buttonColors(containerColor = theme.surface, contentColor = theme.text)
+                                ) { Text("⏰ Sonde 90 s", style = MaterialTheme.typography.labelSmall) }
+                            }
+                            Text(
+                                "📣 Tester vérifie que la permission et le canal fonctionnent. ⏰ Sonde programme le contrôle " +
+                                    "de dans 90 s : quitte l'app tout de suite, puis regarde ici si le réveil a été reçu.",
+                                color = theme.textSecondary, style = MaterialTheme.typography.labelSmall
+                            )
+                        }
+                    }
+                }
+            }
+
             /* ---------- 🔬 Comprendre un trou ---------- */
             Appear(delay = 250) {
                 Column(Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
@@ -606,6 +674,12 @@ private fun openPhoneMaster(context: Context) {
     Toast.makeText(context, "Phone Master introuvable : ouvre les infos de l'application à la place.", Toast.LENGTH_LONG).show()
     openOrToast(context, Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}")))
 }
+
+/** La notification permanente du service de veille est-elle réellement affichée ? (ses propres notifications) */
+private fun keepAliveNotificationVisible(context: Context): Boolean = runCatching {
+    val nm = context.getSystemService(android.app.NotificationManager::class.java)
+    nm.activeNotifications.any { it.id == com.novastats.app.service.NovaKeepAliveService.NOTIFICATION_ID }
+}.getOrDefault(false)
 
 /**
  * Android peut **suspendre** les processus en cache (« Suspend execution for cached apps », Android 11+).
