@@ -24,6 +24,8 @@ object DetectionState {
         val ignoredSessions: List<String> = emptyList(),
         /** Dernier titre capté */
         val lastTrack: String? = null,
+        /** Depuis quand le lecteur ne publie plus sa position (null = il publie normalement). */
+        val playerSilentSince: Long? = null,
         /** Journal des derniers événements (le plus récent en premier) */
         val log: List<String> = emptyList(),
         val lastError: String? = null
@@ -48,6 +50,11 @@ object DetectionState {
     fun mediaSessionAvailable(value: Boolean) = _state.update { it.copy(mediaSessionAvailable = value) }
     fun sessions(active: List<String>, ignored: List<String>) = _state.update { it.copy(activeSessions = active, ignoredSessions = ignored) }
     fun lastTrack(value: String) = _state.update { it.copy(lastTrack = value) }
+
+    /** Le lecteur a-t-il cessé de publier sa position ? (voir NovaListenerService.playerFresh) */
+    fun playerSilent(value: Boolean) = _state.update {
+        it.copy(playerSilentSince = if (value) (it.playerSilentSince ?: System.currentTimeMillis()) else null)
+    }
     fun error(t: Throwable) = _state.update { it.copy(lastError = "${t.javaClass.simpleName}: ${t.message}") }
 
     fun log(message: String) {

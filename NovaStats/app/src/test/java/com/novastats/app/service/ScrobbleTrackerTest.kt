@@ -179,4 +179,39 @@ class ScrobbleTrackerTest {
         assertEquals(0L, gap.recoveredMs)
         assertEquals(20_000L, tracker.current!!.listenedMs(now))
     }
+
+    @Test
+    fun `lecteur muet - le temps continue d_avancer malgre une position figee`() {
+        // Écran éteint : le lecteur cesse de publier. Sa position ne bouge plus, mais la musique joue.
+        tracker.onTrackChanged(a, isPlaying = true, positionMs = 0L, source = "MEDIA_SESSION")
+        var pos = 0L
+        repeat(5) { now += 1_000; pos += 1_000; tracker.onTick(pos, positionFresh = true) }
+        val frozen = pos
+        // 40 s de lecture avec une position figée et un lecteur muet
+        repeat(40) { now += 1_000; tracker.onTick(frozen, positionFresh = false) }
+        // Aucune pause implicite : le temps écouté suit l'horloge
+        assertEquals(true, tracker.current!!.playingSince != null)
+        assertEquals(45_000L, tracker.current!!.listenedMs(now))
+    }
+
+    @Test
+    fun `lecteur frais - une position figee est bien une pause implicite`() {
+        tracker.onTrackChanged(a, isPlaying = true, positionMs = 0L, source = "MEDIA_SESSION")
+        var pos = 0L
+        repeat(20) { now += 1_000; pos += 1_000; tracker.onTick(pos, positionFresh = true) }
+        // Le lecteur publie toujours, mais la position n'avance plus : lecture arrêtée
+        repeat(20) { now += 1_000; tracker.onTick(pos, positionFresh = true) }
+        assertEquals(null, tracker.current!!.playingSince)
+        assertEquals(20_000L, tracker.current!!.listenedMs(now))
+    }
+
+    @Test
+    fun `lecteur muet - le seuil se valide quand meme`() {
+        // Position connue une fois (5 s), puis le lecteur se tait : avant le correctif, le plafond par position
+        // bloquait listenedMs à 5 s + 15 s de marge, donc le seuil de 30 s n'était jamais atteint.
+        tracker.onTrackChanged(a, isPlaying = true, positionMs = 5_000L, source = "MEDIA_SESSION")
+        repeat(35) { now += 1_000; tracker.onTick(5_000L, positionFresh = false) }
+        assertEquals(true, tracker.current!!.isValidated)
+        assertEquals(35_000L, tracker.current!!.listenedMs(now))
+    }
 }

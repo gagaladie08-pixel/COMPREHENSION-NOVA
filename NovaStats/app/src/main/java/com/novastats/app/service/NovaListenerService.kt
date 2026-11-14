@@ -61,6 +61,11 @@ class NovaListenerService : NotificationListenerService() {
     private var pendingRecoveryMs = 0L
     private var pendingRecoveryKey: ScrobbleTracker.TrackKey? = null
 
+    /* ---- 🔇 Fraîcheur du lecteur (position réellement publiée ?) ---- */
+    /** Dernier titre pour lequel on a déjà signalé un lecteur muet (évite de spammer le journal). */
+    private var staleLoggedFor: String? = null
+    private var staleSince: Long = 0L
+
     /* ---- 💾 Écritures allégées de now_playing ---- */
     private var lastNowPlayingWrite = 0L
     private var lastNowPlayingSig: String? = null
@@ -248,8 +253,10 @@ class NovaListenerService : NotificationListenerService() {
                 DetectionState.log("▶ ${key.display} [${c.packageName}] ${stateName(state)}")
             }
             // onTrackChanged gère aussi le même titre (mise à jour de position + détection de loop)
-            val events = tracker.onTrackChanged(key, isPlaying, position, source = "MEDIA_SESSION") +
-                tracker.onPlaybackStateChanged(isPlaying, position)
+            val fresh = playerFresh(state)
+            if (isPlaying) notePlayerSilence(key, state)
+            val events = tracker.onTrackChanged(key, isPlaying, position, source = "MEDIA_SESSION", positionFresh = fresh) +
+                tracker.onPlaybackStateChanged(isPlaying, position, positionFresh = fresh)
             applyPendingRecovery()
             handle(events)
         } catch (t: Throwable) {
@@ -290,6 +297,44 @@ class NovaListenerService : NotificationListenerService() {
         if (cur.key != expected) return
         if (credit > 0L && tracker.creditRecovered(credit) > 0L) {
             DetectionState.log("♻️ ${credit / 1000}s récupérées (le lecteur a continué pendant le gel)")
+        }
+    }
+
+    /**
+     * 🔇 Le lecteur publie-t-il encore sa position ?
+     *
+     * `PlaybackState.lastPositionUpdateTime` est en `elapsedRealtime` : il n'avance que lorsque le lecteur
+     * republie son état. Beaucoup de lecteurs (dont Namida) cessent de le faire quand l'écran s'éteint ou que
+     * l'app passe en arrière-plan. Sans ce test, NovaStats croyait que la lecture était en pause et **cessait de
+     * compter** — exactement le symptôme « dès que je sors de l'appli, plus rien n'est compté ».
+     */
+    private fun playerFresh(state: PlaybackState?): Boolean {
+        state ?: return false
+        val last = state.lastPositionUpdateTime
+        if (last <= 0L) return false
+        val age = SystemClock.elapsedRealtime() - last
+        // Un état en pause peut légitimement ne plus être rafraîchi : seule la lecture compte ici.
+        return age <= ScrobbleRules.PLAYER_STALE_MS
+    }
+
+    /** Journalise une seule fois par titre le passage en « lecteur muet », avec l'âge de la dernière position. */
+    private fun notePlayerSilence(key: ScrobbleTracker.TrackKey, state: PlaybackState?) {
+        val age = state?.lastPositionUpdateTime?.let { SystemClock.elapsedRealtime() - it } ?: -1L
+        if (age < 0 || age > ScrobbleRules.PLAYER_STALE_MS) {
+            val id = "${key.sourceApp}|${key.display}"
+            if (staleLoggedFor != id) {
+                staleLoggedFor = id
+                staleSince = System.currentTimeMillis()
+                DetectionState.playerSilent(true)
+                DetectionState.log(
+                    "🔇 Lecteur muet (position non rafraîchie depuis ${if (age < 0) "jamais" else "${age / 1000}s"}) " +
+                        "— comptage à l'horloge : ${key.display}"
+                )
+            }
+        } else if (staleLoggedFor != null) {
+            DetectionState.log("🔊 Lecteur de nouveau audible (position fraîche) : ${key.display}")
+            staleLoggedFor = null
+            DetectionState.playerSilent(false)
         }
     }
 
@@ -351,6 +396,13 @@ class NovaListenerService : NotificationListenerService() {
         return p + (elapsed * speed).toLong()
     }
 
+    /** Le lecteur actif publie-t-il encore sa position ? (voir [playerFresh]) */
+    private fun activeFresh(): Boolean {
+        val pkg = tracker.current?.key?.sourceApp ?: return true
+        val c = controllers[pkg] ?: return true
+        return playerFresh(c.playbackState)
+    }
+
     /** Position réelle du lecteur actif (pour le garde-fou du ticker). */
     private fun activePosition(): Long? {
         val pkg = tracker.current?.key?.sourceApp ?: return null
@@ -367,7 +419,7 @@ class NovaListenerService : NotificationListenerService() {
         tickJob = scope.launch(Dispatchers.Main) {
             while (isActive) {
                 delay(1_000)
-                handle(tracker.onTick(positionMs = activePosition()))
+                handle(tracker.onTick(positionMs = activePosition(), positionFresh = activeFresh()))
                 ServiceHealth.heartbeat(this@NovaListenerService)
                 val cur = tracker.current
                 if (cur != null) {

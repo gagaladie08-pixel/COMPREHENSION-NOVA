@@ -49,15 +49,22 @@ class ScrobbleTracker(
         /** Au moins une position > 0 reçue du lecteur → le plafond par position est fiable. */
         var positionKnown: Boolean = false,
         /** Dernier instant où la position réelle a avancé. */
-        var positionAdvancedAt: Long = 0
+        var positionAdvancedAt: Long = 0,
+        /**
+         * La position vient-elle d'une mise à jour **récente** du lecteur ?
+         * Si le lecteur a cessé de publier (écran éteint, app en arrière-plan), sa position se fige : elle ne doit
+         * alors plus servir de plafond ni de détection de pause, sinon le temps écouté se bloque.
+         */
+        var positionFresh: Boolean = true
     ) {
         /** Temps écouté brut (horloge), sans plafonds. */
         fun rawListenedMs(now: Long): Long = accumulatedMs + (playingSince?.let { now - it } ?: 0L)
 
-        /** Temps écouté plafonné : durée du morceau, et avancée réelle de la position quand elle est connue. */
+        /** Temps écouté plafonné : durée du morceau, et avancée réelle de la position quand elle est fiable. */
         fun listenedMs(now: Long): Long {
             var l = ScrobbleRules.capListened(rawListenedMs(now), key.durationMs)
-            if (positionKnown && maxPositionMs > startPositionMs) {
+            // 🔇 Position périmée (lecteur muet) : on ne plafonne plus par elle, sinon le compteur se fige.
+            if (positionKnown && positionFresh && maxPositionMs > startPositionMs) {
                 l = l.coerceAtMost(maxPositionMs - startPositionMs + ScrobbleRules.POSITION_MARGIN_MS)
             }
             return l.coerceAtLeast(0L)
@@ -114,14 +121,21 @@ class ScrobbleTracker(
     fun updateThreshold(sec: Int) { thresholdSec = sec }
 
     /** Appelé quand le player signale un nouveau titre (metadata). */
-    fun onTrackChanged(key: TrackKey, isPlaying: Boolean, positionMs: Long? = null, source: String): List<Event> {
+    fun onTrackChanged(
+        key: TrackKey,
+        isPlaying: Boolean,
+        positionMs: Long? = null,
+        source: String,
+        positionFresh: Boolean = true
+    ): List<Event> {
         val now = clock()
         val events = mutableListOf<Event>()
         events += syncClock(now, positionMs)
         val cur = current
         if (cur != null && cur.key == key) {
+            cur.positionFresh = positionFresh
             // Même titre : détecter le loop (retour en début alors qu'on était avancé)
-            val looped = positionMs != null && positionMs < 3_000 && cur.lastPositionMs > 15_000 && (cur.key.durationMs == null || cur.lastPositionMs > cur.key.durationMs / 2)
+            val looped = positionFresh && positionMs != null && positionMs < 3_000 && cur.lastPositionMs > 15_000 && (cur.key.durationMs == null || cur.lastPositionMs > cur.key.durationMs / 2)
             if (!looped) { cur.observePosition(positionMs, now); return events }
             events += end(cur, now)
         } else if (cur != null) {
@@ -130,7 +144,7 @@ class ScrobbleTracker(
         val s = Session(
             key = key, startedAt = now, playingSince = if (isPlaying) now else null, pausedAt = if (isPlaying) null else now,
             lastPositionMs = positionMs?.coerceAtLeast(0L) ?: 0L, lastPositionAt = if (positionMs != null) now else 0L,
-            detectionSource = source
+            detectionSource = source, positionFresh = positionFresh
         )
         s.observePosition(positionMs, now)
         current = s
@@ -139,10 +153,11 @@ class ScrobbleTracker(
     }
 
     /** Appelé quand l'état lecture/pause change. */
-    fun onPlaybackStateChanged(isPlaying: Boolean, positionMs: Long? = null): List<Event> {
+    fun onPlaybackStateChanged(isPlaying: Boolean, positionMs: Long? = null, positionFresh: Boolean = true): List<Event> {
         val now = clock()
         val gap = syncClock(now, positionMs)
         val cur = current ?: return gap
+        cur.positionFresh = positionFresh
         cur.observePosition(positionMs, now)
         return gap + if (isPlaying) resume(cur, now) else pause(cur, now)
     }
@@ -151,11 +166,23 @@ class ScrobbleTracker(
      * Appelé périodiquement (tick ~1 s) pour valider le seuil pendant la lecture.
      * [positionMs] = position réelle du lecteur si disponible (extrapolée côté service) : sert de garde-fou.
      */
-    fun onTick(positionMs: Long? = null): List<Event> {
+    fun onTick(positionMs: Long? = null, positionFresh: Boolean = true): List<Event> {
         val now = clock()
         val events = mutableListOf<Event>()
         events += syncClock(now, positionMs)
         val cur = current ?: return events
+        cur.positionFresh = positionFresh
+        // 🔇 Lecteur muet : sa position ne bouge plus parce qu'il ne publie plus rien (écran éteint, app en
+        // arrière-plan). Ce n'est PAS une pause : on continue de compter à l'horloge, plafonné par la durée.
+        if (!positionFresh) {
+            // La position reste utile pour l'affichage, mais le comptage avance à l'horloge.
+            cur.observePosition(positionMs, now)
+            if (cur.playingSince != null && !cur.isValidated && ScrobbleRules.isValidated(cur.listenedMs(now), thresholdSec)) {
+                cur.validatedAt = now
+                events += Event.Validated(cur)
+            }
+            return events
+        }
         if (positionMs != null && positionMs >= 0 && cur.positionKnown) {
             if (cur.playingSince != null && positionMs <= cur.maxPositionMs && now - cur.positionAdvancedAt > ScrobbleRules.POSITION_MARGIN_MS) {
                 // Lecteur figé : la position n'avance plus depuis > 15 s alors qu'on compte → pause implicite (événement manqué)
@@ -221,6 +248,8 @@ class ScrobbleTracker(
      */
     private fun recoverDuringGap(cur: Session, gap: Long, positionMs: Long?): Long {
         if (gap > ScrobbleRules.RECOVER_MAX_GAP_MS) return 0L
+        // Position extrapolée d'un lecteur muet : elle avance avec l'horloge, donc elle ne prouve rien.
+        if (!cur.positionFresh) return 0L
         val pos = positionMs ?: return 0L
         if (cur.lastPositionAt <= 0L) return 0L
         val advanced = pos - cur.lastPositionMs

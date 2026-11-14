@@ -124,7 +124,7 @@ fun DetectionHealthScreen(onBack: () -> Unit) {
     }
 
     /* ---------- Vérifications ---------- */
-    val checks = remember(accessGranted, detection.listenerConnected, detection.mediaSessionAvailable, heartbeatOk, batteryExempt, plays7, health.lastHeartbeat, gaps, freezerOn) {
+    val checks = remember(accessGranted, detection.listenerConnected, detection.mediaSessionAvailable, heartbeatOk, batteryExempt, plays7, health.lastHeartbeat, gaps, freezerOn, detection.playerSilentSince) {
         listOf(
             HealthCheck(
                 "🔔", "Accès aux notifications", accessGranted,
@@ -175,6 +175,14 @@ fun DetectionHealthScreen(onBack: () -> Unit) {
                 weight = 0,
                 actionLabel = "Ouvrir les options pour les développeurs",
                 action = { openOrToast(context, Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS)) }
+            ),
+            HealthCheck(
+                "🔇", "Le lecteur publie sa position", detection.playerSilentSince == null,
+                detection.playerSilentSince?.let {
+                    "Le lecteur ne rafraîchit plus sa position depuis ${ServiceHealth.ago(it)} : le temps est compté à " +
+                        "l'horloge. C'est normal écran éteint — et c'est justement ce que la 0.22.83 sait gérer."
+                } ?: "Le lecteur met à jour sa position : la détection s'appuie sur la réalité du morceau.",
+                weight = 0
             ),
             HealthCheck(
                 "🧊", "Trous de détection aujourd'hui", gaps.count == 0,

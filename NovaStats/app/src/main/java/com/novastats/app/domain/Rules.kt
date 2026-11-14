@@ -583,6 +583,14 @@ object ScrobbleRules {
     const val DURATION_MARGIN_MS = 5_000L
     /** Marge au-dessus de l'avancée réelle de position (lecteur) pour le plafond du temps écouté. */
     const val POSITION_MARGIN_MS = 15_000L
+
+    /**
+     * 🔇 Au-delà de ce délai sans **mise à jour de position** publiée par le lecteur, sa position n'est plus une
+     * source de vérité : beaucoup de lecteurs cessent de rafraîchir leur `PlaybackState` quand l'écran s'éteint.
+     * Dans ce cas le plafond par position et la pause implicite sont **désactivés** (sinon le temps écouté se fige
+     * et plus rien n'est enregistré en arrière-plan).
+     */
+    const val PLAYER_STALE_MS = 20_000L
     /** Plafond absolu d'une écoute quand le lecteur ne donne pas la durée. */
     const val MAX_LISTEN_UNKNOWN_DURATION_MS = 20 * 60 * 1000L
 
