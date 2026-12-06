@@ -1029,6 +1029,7 @@ private fun ServicePage(onOpenHealth: () -> Unit = {}) {
     val scope = rememberCoroutineScope()
     val theme = Nova.theme
     val watchdog by settings.watchdogEnabled.collectAsStateWithLifecycle(initialValue = true)
+    val backgroundWakeLock by settings.backgroundMonitoringWakeLock.collectAsStateWithLifecycle(initialValue = true)
     var accessGranted by remember { mutableStateOf(NovaListenerService.isEnabled(context)) }
     LifecycleResumeEffect(Unit) { accessGranted = NovaListenerService.isEnabled(context); onPauseOrDispose { } }
     val detection by DetectionState.state.collectAsStateWithLifecycle()
@@ -1063,6 +1064,12 @@ private fun ServicePage(onOpenHealth: () -> Unit = {}) {
                     onClick = { context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) }, modifier = Modifier.fillMaxWidth(),
                     colors = ButtonDefaults.buttonColors(containerColor = theme.surface, contentColor = theme.text)
                 ) { Text("🔋 Désactiver l'optimisation batterie") }
+                Spacer(Modifier.height(8.dp))
+                ToggleRow(
+                    "Surveillance renforcée en arrière-plan",
+                    "Garde le CPU éveillé dès que tu quittes NovaStats, même avant le premier morceau. Peut augmenter la consommation de batterie écran éteint.",
+                    backgroundWakeLock
+                ) { scope.launch { settings.setBackgroundMonitoringWakeLock(it) } }
                 Spacer(Modifier.height(8.dp))
                 ToggleRow("Watchdog", "Vérification toutes les 15 min + à l'ouverture : relance le listener s'il est endormi", watchdog) {
                     scope.launch { settings.setWatchdog(it); if (it) com.novastats.app.service.Watchdog.schedule(context) else com.novastats.app.service.Watchdog.cancel(context) }

@@ -138,6 +138,7 @@ class NovaListenerService : NotificationListenerService() {
         activePackage = null
         handle(tracker.onPlayerGone())
         syncPlaybackWakeLock()
+        BackgroundMonitoringWakeLock.release("listener déconnecté — détection indisponible")
         requestRebind(component)
     }
 
@@ -151,6 +152,7 @@ class NovaListenerService : NotificationListenerService() {
         scope.cancel()
         val finalEvents = tracker.onPlayerGone()
         releasePlaybackWakeLock()
+        BackgroundMonitoringWakeLock.release("service détruit")
         if (finalEvents.isNotEmpty()) runCatching {
             kotlinx.coroutines.runBlocking(Dispatchers.IO) { kotlinx.coroutines.withTimeout(3_000) { handleNow(finalEvents) } }
         }

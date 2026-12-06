@@ -30,6 +30,7 @@ class SettingsRepository(private val context: Context) {
         val FILTER_LONG_TRACKS = booleanPreferencesKey("filter_long_tracks")
         val TRACK_MUTED = booleanPreferencesKey("track_when_muted")
         val WATCHDOG = booleanPreferencesKey("watchdog_enabled")
+        val BACKGROUND_MONITORING_WAKE_LOCK = booleanPreferencesKey("background_monitoring_wake_lock")
         val FIRST_LAUNCH_DONE = booleanPreferencesKey("first_launch_done")
         val AUTO_ENRICH = booleanPreferencesKey("auto_enrich")
         val ENRICH_WIFI_ONLY = booleanPreferencesKey("enrich_wifi_only")
@@ -108,6 +109,8 @@ class SettingsRepository(private val context: Context) {
     val filterLongTracks: Flow<Boolean> = context.dataStore.data.map { it[Keys.FILTER_LONG_TRACKS] ?: true }
     val trackWhenMuted: Flow<Boolean> = context.dataStore.data.map { it[Keys.TRACK_MUTED] ?: false }
     val watchdogEnabled: Flow<Boolean> = context.dataStore.data.map { it[Keys.WATCHDOG] ?: true }
+    /** Activé par défaut pour renforcer la détection écran éteint; désactivable si la batterie baisse. */
+    val backgroundMonitoringWakeLock: Flow<Boolean> = context.dataStore.data.map { it[Keys.BACKGROUND_MONITORING_WAKE_LOCK] ?: true }
     val firstLaunchDone: Flow<Boolean> = context.dataStore.data.map { it[Keys.FIRST_LAUNCH_DONE] ?: false }
 
     suspend fun setTheme(id: String) = context.dataStore.edit { it[Keys.THEME] = id }
@@ -125,6 +128,7 @@ class SettingsRepository(private val context: Context) {
     suspend fun setFilterLongTracks(v: Boolean) = context.dataStore.edit { it[Keys.FILTER_LONG_TRACKS] = v }
     suspend fun setTrackWhenMuted(v: Boolean) = context.dataStore.edit { it[Keys.TRACK_MUTED] = v }
     suspend fun setWatchdog(v: Boolean) = context.dataStore.edit { it[Keys.WATCHDOG] = v }
+    suspend fun setBackgroundMonitoringWakeLock(v: Boolean) = context.dataStore.edit { it[Keys.BACKGROUND_MONITORING_WAKE_LOCK] = v }
     suspend fun setFirstLaunchDone() = context.dataStore.edit { it[Keys.FIRST_LAUNCH_DONE] = true }
     /** Rejoue l'introduction (Réglages → Apparence / À propos). */
     suspend fun replayOnboarding() = context.dataStore.edit { it[Keys.FIRST_LAUNCH_DONE] = false }

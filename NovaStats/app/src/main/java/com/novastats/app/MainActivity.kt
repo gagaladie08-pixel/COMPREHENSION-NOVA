@@ -5,6 +5,7 @@ import android.widget.Toast
 import androidx.lifecycle.lifecycleScope
 import com.novastats.app.data.repository.UserImages
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.first
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -25,6 +26,14 @@ import com.novastats.app.ui.theme.NovaStatsTheme
 import com.novastats.app.ui.theme.NovaThemes
 
 class MainActivity : ComponentActivity() {
+    private var backgroundMonitoringGeneration = 0
+
+    override fun onStart() {
+        super.onStart()
+        backgroundMonitoringGeneration++
+        com.novastats.app.service.BackgroundMonitoringWakeLock.release("NovaStats au premier plan")
+    }
+
     override fun onNewIntent(intent: android.content.Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
@@ -71,6 +80,22 @@ class MainActivity : ComponentActivity() {
         if (!isFinishing) {
             runCatching { com.novastats.app.service.DetectionState.log("📴 App en arrière-plan — sonde dans 90 s") }
             runCatching { com.novastats.app.service.ReviveAlarms.probe(this) }
+
+            // Le verrou de lecture ne peut s'activer qu'après détection d'un titre. Celui-ci couvre aussi
+            // l'attente du premier morceau, si l'utilisateur a activé le mode de surveillance renforcée.
+            val attempt = ++backgroundMonitoringGeneration
+            lifecycleScope.launch {
+                val enabled = runCatching {
+                    (application as NovaStatsApp).settings.backgroundMonitoringWakeLock.first()
+                }.getOrDefault(false)
+                val stillBackground = attempt == backgroundMonitoringGeneration &&
+                    !lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)
+                if (stillBackground && enabled && com.novastats.app.service.NovaListenerService.isEnabled(this@MainActivity)) {
+                    com.novastats.app.service.BackgroundMonitoringWakeLock.acquire(this@MainActivity)
+                } else if (stillBackground) {
+                    com.novastats.app.service.BackgroundMonitoringWakeLock.release("surveillance désactivée ou accès au listener absent")
+                }
+            }
         }
     }
 
