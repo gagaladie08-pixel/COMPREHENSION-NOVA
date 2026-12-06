@@ -130,12 +130,13 @@ class ScrobbleTracker(
     ): List<Event> {
         val now = clock()
         val events = mutableListOf<Event>()
-        val cur = current
-        val sameTrack = cur?.key == key
+        val beforeSync = current
+        val sameTrack = beforeSync?.key == key
         // La position du nouvel élément ne peut pas servir de preuve de reprise pour l'ancien.
-        if (sameTrack) cur?.positionFresh = positionFresh
+        if (sameTrack) beforeSync?.positionFresh = positionFresh
         events += syncClock(now, positionMs.takeIf { sameTrack })
-        if (cur != null && sameTrack) {
+        val cur = current
+        if (cur != null && cur.key == key) {
             // Même titre : détecter le loop (retour en début alors qu'on était avancé)
             val looped = positionFresh && positionMs != null && positionMs < 3_000 && cur.lastPositionMs > 15_000 && (cur.key.durationMs == null || cur.lastPositionMs > cur.key.durationMs / 2)
             if (!looped) { cur.observePosition(positionMs, now); return events }
