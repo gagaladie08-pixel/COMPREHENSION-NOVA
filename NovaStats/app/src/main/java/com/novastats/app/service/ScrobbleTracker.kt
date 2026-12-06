@@ -130,10 +130,12 @@ class ScrobbleTracker(
     ): List<Event> {
         val now = clock()
         val events = mutableListOf<Event>()
-        events += syncClock(now, positionMs)
         val cur = current
-        if (cur != null && cur.key == key) {
-            cur.positionFresh = positionFresh
+        val sameTrack = cur?.key == key
+        // La position du nouvel élément ne peut pas servir de preuve de reprise pour l'ancien.
+        if (sameTrack) cur?.positionFresh = positionFresh
+        events += syncClock(now, positionMs.takeIf { sameTrack })
+        if (cur != null && sameTrack) {
             // Même titre : détecter le loop (retour en début alors qu'on était avancé)
             val looped = positionFresh && positionMs != null && positionMs < 3_000 && cur.lastPositionMs > 15_000 && (cur.key.durationMs == null || cur.lastPositionMs > cur.key.durationMs / 2)
             if (!looped) { cur.observePosition(positionMs, now); return events }
@@ -155,6 +157,7 @@ class ScrobbleTracker(
     /** Appelé quand l'état lecture/pause change. */
     fun onPlaybackStateChanged(isPlaying: Boolean, positionMs: Long? = null, positionFresh: Boolean = true): List<Event> {
         val now = clock()
+        current?.positionFresh = positionFresh
         val gap = syncClock(now, positionMs)
         val cur = current ?: return gap
         cur.positionFresh = positionFresh
@@ -168,6 +171,9 @@ class ScrobbleTracker(
      */
     fun onTick(positionMs: Long? = null, positionFresh: Boolean = true): List<Event> {
         val now = clock()
+        // La fraîcheur décrit cette position entrante : elle doit être posée avant le rattrapage d'un trou,
+        // sinon une position extrapolée alors devenue périmée peut être créditée comme preuve de lecture.
+        current?.positionFresh = positionFresh
         val events = mutableListOf<Event>()
         events += syncClock(now, positionMs)
         val cur = current ?: return events

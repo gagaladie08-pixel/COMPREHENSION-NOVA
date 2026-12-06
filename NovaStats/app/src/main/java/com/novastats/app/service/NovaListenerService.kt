@@ -64,7 +64,6 @@ class NovaListenerService : NotificationListenerService() {
     /* ---- 🔇 Fraîcheur du lecteur (position réellement publiée ?) ---- */
     /** Dernier titre pour lequel on a déjà signalé un lecteur muet (évite de spammer le journal). */
     private var staleLoggedFor: String? = null
-    private var staleSince: Long = 0L
 
     /* ---- 💾 Écritures allégées de now_playing ---- */
     private var lastNowPlayingWrite = 0L
@@ -324,7 +323,6 @@ class NovaListenerService : NotificationListenerService() {
             val id = "${key.sourceApp}|${key.display}"
             if (staleLoggedFor != id) {
                 staleLoggedFor = id
-                staleSince = System.currentTimeMillis()
                 DetectionState.playerSilent(true)
                 DetectionState.log(
                     "🔇 Lecteur muet (position non rafraîchie depuis ${if (age < 0) "jamais" else "${age / 1000}s"}) " +
@@ -419,6 +417,18 @@ class NovaListenerService : NotificationListenerService() {
         tickJob = scope.launch(Dispatchers.Main) {
             while (isActive) {
                 delay(1_000)
+                val observed = tracker.current
+                val controller = observed
+                    ?.takeIf { it.playingSince != null }
+                    ?.let { controllers[it.key.sourceApp] }
+                if (observed != null && observed.playingSince != null && controller != null) {
+                    // Le lecteur peut cesser d'envoyer des callbacks quand l'écran s'éteint :
+                    // vérifier la fraîcheur depuis le ticker pour que le diagnostic reflète aussi ce cas.
+                    notePlayerSilence(observed.key, runCatching { controller.playbackState }.getOrNull())
+                } else if (staleLoggedFor != null) {
+                    staleLoggedFor = null
+                    DetectionState.playerSilent(false)
+                }
                 handle(tracker.onTick(positionMs = activePosition(), positionFresh = activeFresh()))
                 ServiceHealth.heartbeat(this@NovaListenerService)
                 val cur = tracker.current

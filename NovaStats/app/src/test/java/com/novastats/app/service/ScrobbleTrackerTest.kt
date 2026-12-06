@@ -181,6 +181,43 @@ class ScrobbleTrackerTest {
     }
 
     @Test
+    fun `gel - une position extrapolee perimee ne prouve pas la reprise`() {
+        var pos = 0L
+        tracker.onTrackChanged(a, isPlaying = true, positionMs = pos, source = "MEDIA_SESSION")
+        now += 1_000
+        pos += 1_000
+        tracker.onTick(pos, positionFresh = true)
+
+        // Pendant le gel, le PlaybackState devient périmé. La position extrapolée avance
+        // avec l'horloge, mais elle ne constitue plus une preuve de lecture réelle.
+        now += 60_000
+        pos += 60_000
+        val ev = tracker.onTick(pos, positionFresh = false)
+        val gap = ev.filterIsInstance<Event.Gap>().single()
+        assertEquals(60_000L, gap.gapMs)
+        assertEquals(0L, gap.recoveredMs)
+        assertEquals(1_000L, tracker.current!!.listenedMs(now))
+    }
+
+    @Test
+    fun `changement de titre - position du nouveau morceau ne recupere pas le precedent`() {
+        tracker.onTrackChanged(a, isPlaying = true, positionMs = 0L, source = "MEDIA_SESSION")
+        now += 1_000
+        tracker.onTick(1_000L, positionFresh = true)
+
+        // Le nouveau titre démarre à 60 s. Cette position ne prouve rien sur l'ancien titre.
+        now += 60_000
+        val events = tracker.onTrackChanged(
+            b, isPlaying = true, positionMs = 60_000L, source = "MEDIA_SESSION", positionFresh = false
+        )
+        val gap = events.filterIsInstance<Event.Gap>().single()
+        val ended = events.filterIsInstance<Event.Ended>().single()
+        assertEquals(0L, gap.recoveredMs)
+        assertEquals(1_000L, ended.listenedMs)
+        assertEquals(b, tracker.current!!.key)
+    }
+
+    @Test
     fun `lecteur muet - le temps continue d_avancer malgre une position figee`() {
         // Écran éteint : le lecteur cesse de publier. Sa position ne bouge plus, mais la musique joue.
         tracker.onTrackChanged(a, isPlaying = true, positionMs = 0L, source = "MEDIA_SESSION")

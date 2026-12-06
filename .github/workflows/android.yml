@@ -152,7 +152,7 @@ jobs:
 
       # Publication dans "Releases" : lien direct téléchargeable depuis un téléphone, sans connexion GitHub.
       - name: Publier dans GitHub Releases
-        if: always() && steps.apk.outcome == 'success'
+        if: always() && steps.apk.outcome == 'success' && github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.apk.outputs.tag }}
