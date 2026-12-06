@@ -48,6 +48,10 @@ class NovaListenerService : NotificationListenerService() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val tracker = ScrobbleTracker()
     private var tickJob: Job? = null
+    private var sessionGoneJob: Job? = null
+    private var sessionGoneGeneration = 0
+    private var lastActiveSessionsPollMs = 0L
+    private var backgroundMonitoringEnabled = true
     /** Maintient le CPU éveillé uniquement pendant une lecture active, écran éteint compris. */
     private var playbackWakeLock: PowerManager.WakeLock? = null
     private var playbackWakeLockAcquiredAt = 0L
@@ -85,6 +89,7 @@ class NovaListenerService : NotificationListenerService() {
         DetectionState.bind(this)
         DetectionState.log("Service créé")
         scope.launch {
+            launch { app.settings.backgroundMonitoringWakeLock.collect { backgroundMonitoringEnabled = it } }
             launch { app.settings.thresholdSec.collect { tracker.updateThreshold(it); DetectionState.log("Seuil : ${it}s") } }
             launch { app.settings.blacklistArtists.collect { blacklistArtists = it.map { a -> a.trim().lowercase() }.toSet() } }
             launch { app.settings.filterLongTracks.collect { filterLongTracks = it } }
@@ -132,6 +137,7 @@ class NovaListenerService : NotificationListenerService() {
         ServiceHealth.connected(this, false)
         DetectionState.log("Accès aux notifications : déconnecté → demande de reconnexion")
         runCatching { sessionManager.removeOnActiveSessionsChangedListener(sessionsListener) }
+        cancelPendingPlayerGone()
         unbindAll()
         tickJob?.cancel()
         // On ne recevra plus d'événements : clôture propre de l'écoute en cours (sinon son chrono continuerait à tourner)
@@ -146,6 +152,7 @@ class NovaListenerService : NotificationListenerService() {
         DetectionState.connected(false)
         ServiceHealth.connected(this, false)
         DetectionState.log("Service détruit")
+        cancelPendingPlayerGone()
         unbindAll()
         tickJob?.cancel()
         // Arrête d'abord les écritures du scope; la clôture finale est alors persistée sans concurrence.
@@ -161,8 +168,8 @@ class NovaListenerService : NotificationListenerService() {
 
     /* ---------------- MediaSession (source principale) ---------------- */
 
-    private fun refreshSessions() {
-        runCatching { bindControllers(sessionManager.getActiveSessions(component)) }
+    private fun refreshSessions(reconcileExisting: Boolean = false) {
+        runCatching { bindControllers(sessionManager.getActiveSessions(component), reconcileExisting) }
             .onFailure { DetectionState.error(it) }
     }
 
@@ -176,45 +183,78 @@ class NovaListenerService : NotificationListenerService() {
         return blacklistKeywords.any { hay.contains(it) }
     }
 
-    private fun bindControllers(list: List<MediaController>) {
+    private fun bindControllers(list: List<MediaController>, reconcileExisting: Boolean = false) {
         val wanted = list.filter { isAllowed(it.packageName) }.associateBy { it.packageName }
         val ignored = list.map { it.packageName }.filterNot { isAllowed(it) }
         DetectionState.sessions(wanted.keys.toList(), ignored)
 
-        // Désenregistrer ceux disparus
-        controllers.forEach { (pkg, c) ->
-            if (pkg !in wanted) {
-                callbacks.remove(pkg)?.let { runCatching { c.unregisterCallback(it) } }
-                DetectionState.log("Session fermée : $pkg")
-                if (pkg == activePackage) {
+        // Une app peut remplacer sa MediaSession sans changer de package. Réattacher aussi dans ce cas.
+        controllers.forEach { (pkg, oldController) ->
+            val replacement = wanted[pkg]
+            val tokenChanged = replacement != null && replacement.sessionToken != oldController.sessionToken
+            if (replacement == null || tokenChanged) {
+                callbacks.remove(pkg)?.let { runCatching { oldController.unregisterCallback(it) } }
+                DetectionState.log(if (replacement == null) "Session fermée : $pkg" else "Session renouvelée : $pkg")
+                if (pkg == activePackage && replacement == null) {
                     activePackage = null
-                    handle(tracker.onPlayerGone())
-                    syncPlaybackWakeLock()
+                    schedulePlayerGone("session $pkg disparue")
                 }
             }
         }
-        // Enregistrer les nouveaux
-        wanted.forEach { (pkg, c) ->
-            if (pkg !in controllers) {
-                DetectionState.log("Session détectée : $pkg")
-                val cb = object : MediaController.Callback() {
-                    override fun onMetadataChanged(metadata: MediaMetadata?) { onSession(c, metadata, c.playbackState) }
-                    override fun onPlaybackStateChanged(state: PlaybackState?) { onSession(c, c.metadata, state) }
+
+        wanted.forEach { (pkg, controller) ->
+            val existing = controllers[pkg]
+            val needsAttach = existing == null || existing.sessionToken != controller.sessionToken
+            if (needsAttach) {
+                if (existing == null) DetectionState.log("Session détectée : $pkg")
+                val callback = object : MediaController.Callback() {
+                    override fun onMetadataChanged(metadata: MediaMetadata?) { onSession(controller, metadata, controller.playbackState) }
+                    override fun onPlaybackStateChanged(state: PlaybackState?) { onSession(controller, controller.metadata, state) }
                     override fun onSessionDestroyed() {
                         DetectionState.log("Session détruite : $pkg")
-                        if (pkg == activePackage) {
+                        // Une ancienne session peut signaler sa destruction après que le lecteur en a créé une nouvelle.
+                        if (controllers[pkg]?.sessionToken == controller.sessionToken && pkg == activePackage) {
                             activePackage = null
-                            handle(tracker.onPlayerGone())
-                            syncPlaybackWakeLock()
+                            schedulePlayerGone("session $pkg détruite")
                         }
                     }
                 }
-                c.registerCallback(cb, mainHandler)
-                callbacks[pkg] = cb
-                onSession(c, c.metadata, c.playbackState)
+                controller.registerCallback(callback, mainHandler)
+                callbacks[pkg] = callback
+                onSession(controller, controller.metadata, controller.playbackState)
+            } else if (reconcileExisting) {
+                // Relecture périodique des états : certains lecteurs changent leur session sans envoyer le callback attendu.
+                // Ne réinjecte pas les vieilles sessions en pause des autres lecteurs.
+                val state = controller.playbackState
+                if (state?.state == PlaybackState.STATE_PLAYING || tracker.current?.key?.sourceApp == pkg) {
+                    onSession(controller, controller.metadata, state)
+                }
             }
         }
         controllers = wanted
+    }
+
+    /** Un remplacement très bref de MediaSession ne doit pas clore une écoute à 0 seconde. */
+    private fun schedulePlayerGone(reason: String) {
+        val expectedKey = tracker.current?.key ?: return
+        sessionGoneJob?.cancel()
+        val generation = ++sessionGoneGeneration
+        DetectionState.log("⏳ $reason — attente ${SESSION_REPLACEMENT_GRACE_MS / 1000}s d'une session de remplacement")
+        sessionGoneJob = scope.launch(Dispatchers.Main) {
+            delay(SESSION_REPLACEMENT_GRACE_MS)
+            if (generation == sessionGoneGeneration && tracker.current?.key == expectedKey && activePackage == null) {
+                handle(tracker.onPlayerGone())
+                syncPlaybackWakeLock()
+                DetectionState.log("Aucune session de remplacement — écoute clôturée")
+            }
+            if (generation == sessionGoneGeneration) sessionGoneJob = null
+        }
+    }
+
+    private fun cancelPendingPlayerGone() {
+        sessionGoneGeneration++
+        sessionGoneJob?.cancel()
+        sessionGoneJob = null
     }
 
     private fun unbindAll() {
@@ -263,6 +303,7 @@ class NovaListenerService : NotificationListenerService() {
                 sourceApp = c.packageName,
                 albumArtist = metadata.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST)
             )
+            cancelPendingPlayerGone()
             val position = realPosition(state)
             // ♻️ Premier titre vu après une reconnexion : y a-t-il eu un gel récupérable ?
             if (!recoveryChecked && isPlaying) evaluateFrozenRecovery(key, c.packageName, position)
@@ -393,9 +434,9 @@ class NovaListenerService : NotificationListenerService() {
 
     override fun onNotificationRemoved(sbn: StatusBarNotification) {
         if (tracker.current?.key?.sourceApp == sbn.packageName && !controllers.containsKey(sbn.packageName)) {
-            DetectionState.log("Notification retirée : ${sbn.packageName}")
-            handle(tracker.onPlayerGone())
-            syncPlaybackWakeLock()
+            DetectionState.log("Notification retirée : ${sbn.packageName} — attente d'une session de remplacement")
+            activePackage = null
+            schedulePlayerGone("notification de ${sbn.packageName} retirée")
         }
     }
 
@@ -491,6 +532,13 @@ class NovaListenerService : NotificationListenerService() {
         tickJob = scope.launch(Dispatchers.Main) {
             while (isActive) {
                 delay(1_000)
+                val elapsedNow = SystemClock.elapsedRealtime()
+                if (backgroundMonitoringEnabled && elapsedNow - lastActiveSessionsPollMs >= ACTIVE_SESSION_REFRESH_MS) {
+                    lastActiveSessionsPollMs = elapsedNow
+                    // Certains lecteurs (dont Namida) peuvent remplacer leur MediaSession sans callback fiable.
+                    // Le verrou arrière-plan permet au ticker de retrouver l'état publié par Android.
+                    refreshSessions(reconcileExisting = true)
+                }
                 val observed = tracker.current
                 val controller = observed
                     ?.takeIf { it.playingSince != null }
@@ -695,6 +743,8 @@ class NovaListenerService : NotificationListenerService() {
          * en pause, la ligne ne change plus, donc plus aucune écriture Room (l'app peut dormir).
          */
         private const val NOW_PLAYING_EVERY_MS = 2_000L
+        private const val ACTIVE_SESSION_REFRESH_MS = 15_000L
+        private const val SESSION_REPLACEMENT_GRACE_MS = 3_000L
         private const val PLAYBACK_WAKE_LOCK_TIMEOUT_MS = 10 * 60_000L
         private const val PLAYBACK_WAKE_LOCK_RENEW_MS = 5 * 60_000L
 
