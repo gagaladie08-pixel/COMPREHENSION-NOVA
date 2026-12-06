@@ -20,7 +20,8 @@ import com.novastats.app.NovaStatsApp
  *
  * Le `NotificationListenerService` seul est gelé / tué par les surcouches (MIUI, ColorOS, EMUI, One UI…) dès que
  * l'app quitte l'écran. Ce service affiche une notification discrète et silencieuse « 🎧 NovaStats veille » :
- * le process passe en priorité premier plan et n'est plus gelé. Il ne fait rien d'autre (pas de CPU, pas de wakelock).
+ * le process passe en priorité premier plan et devient moins susceptible d'être tué. Il ne maintient pas le CPU éveillé.
+ * NovaListenerService prend un verrou CPU partiel séparé uniquement pendant une lecture active, puis le libère.
  *
  * Démarré par : le listener (à la connexion), l'app (à l'ouverture), le BootReceiver et le watchdog.
  */

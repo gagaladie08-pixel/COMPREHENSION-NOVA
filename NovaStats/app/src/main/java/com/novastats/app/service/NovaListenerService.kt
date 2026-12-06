@@ -8,6 +8,7 @@ import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.Settings
 import android.service.notification.NotificationListenerService
@@ -47,6 +48,9 @@ class NovaListenerService : NotificationListenerService() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val tracker = ScrobbleTracker()
     private var tickJob: Job? = null
+    /** Maintient le CPU éveillé uniquement pendant une lecture active, écran éteint compris. */
+    private var playbackWakeLock: PowerManager.WakeLock? = null
+    private var playbackWakeLockAcquiredAt = 0L
     private var controllers = emptyMap<String, MediaController>()
     private val callbacks = HashMap<String, MediaController.Callback>()
     private var whitelist: Set<String> = emptySet()
@@ -133,6 +137,7 @@ class NovaListenerService : NotificationListenerService() {
         // On ne recevra plus d'événements : clôture propre de l'écoute en cours (sinon son chrono continuerait à tourner)
         activePackage = null
         handle(tracker.onPlayerGone())
+        syncPlaybackWakeLock()
         requestRebind(component)
     }
 
@@ -144,10 +149,10 @@ class NovaListenerService : NotificationListenerService() {
         tickJob?.cancel()
         // Arrête d'abord les écritures du scope; la clôture finale est alors persistée sans concurrence.
         scope.cancel()
-        tracker.onPlayerGone().let { events ->
-            if (events.isNotEmpty()) runCatching {
-                kotlinx.coroutines.runBlocking(Dispatchers.IO) { kotlinx.coroutines.withTimeout(3_000) { handleNow(events) } }
-            }
+        val finalEvents = tracker.onPlayerGone()
+        releasePlaybackWakeLock()
+        if (finalEvents.isNotEmpty()) runCatching {
+            kotlinx.coroutines.runBlocking(Dispatchers.IO) { kotlinx.coroutines.withTimeout(3_000) { handleNow(finalEvents) } }
         }
         super.onDestroy()
     }
@@ -179,7 +184,11 @@ class NovaListenerService : NotificationListenerService() {
             if (pkg !in wanted) {
                 callbacks.remove(pkg)?.let { runCatching { c.unregisterCallback(it) } }
                 DetectionState.log("Session fermée : $pkg")
-                if (pkg == activePackage) { activePackage = null; handle(tracker.onPlayerGone()) }
+                if (pkg == activePackage) {
+                    activePackage = null
+                    handle(tracker.onPlayerGone())
+                    syncPlaybackWakeLock()
+                }
             }
         }
         // Enregistrer les nouveaux
@@ -191,7 +200,11 @@ class NovaListenerService : NotificationListenerService() {
                     override fun onPlaybackStateChanged(state: PlaybackState?) { onSession(c, c.metadata, state) }
                     override fun onSessionDestroyed() {
                         DetectionState.log("Session détruite : $pkg")
-                        if (pkg == activePackage) { activePackage = null; handle(tracker.onPlayerGone()) }
+                        if (pkg == activePackage) {
+                            activePackage = null
+                            handle(tracker.onPlayerGone())
+                            syncPlaybackWakeLock()
+                        }
                     }
                 }
                 c.registerCallback(cb, mainHandler)
@@ -233,7 +246,11 @@ class NovaListenerService : NotificationListenerService() {
             val durationMs = metadata.getLong(MediaMetadata.METADATA_KEY_DURATION).takeIf { it > 0 }
             val tooLong = filterLongTracks && durationMs != null && durationMs > 10 * 60_000L
             if (isBlacklisted(title, artist) || tooLong) {
-                if (tracker.current != null) { handle(tracker.onPlayerGone()); DetectionState.log(if (tooLong) "⏭️ > 10 min ignoré (filtre) : $title" else "⛔ Blacklist : $title — ${artist ?: ""}") }
+                if (tracker.current != null) {
+                    handle(tracker.onPlayerGone())
+                    syncPlaybackWakeLock()
+                    DetectionState.log(if (tooLong) "⏭️ > 10 min ignoré (filtre) : $title" else "⛔ Blacklist : $title — ${artist ?: ""}")
+                }
                 return
             }
             val key = ScrobbleTracker.TrackKey(
@@ -257,6 +274,7 @@ class NovaListenerService : NotificationListenerService() {
             val events = tracker.onTrackChanged(key, isPlaying, position, source = "MEDIA_SESSION", positionFresh = fresh) +
                 tracker.onPlaybackStateChanged(isPlaying, position, positionFresh = fresh)
             applyPendingRecovery()
+            syncPlaybackWakeLock()
             handle(events)
         } catch (t: Throwable) {
             Log.e(tag, "onSession", t)
@@ -364,6 +382,7 @@ class NovaListenerService : NotificationListenerService() {
             DetectionState.log("▶ ${key.display} [${sbn.packageName}] via notification")
             // Sans état de lecture fiable, on suppose "en lecture" tant que la notification est présente.
             handle(tracker.onTrackChanged(key, isPlaying = true, source = "NOTIFICATION"))
+            syncPlaybackWakeLock()
         } catch (t: Throwable) {
             Log.e(tag, "onNotificationPosted", t)
             DetectionState.error(t)
@@ -374,6 +393,7 @@ class NovaListenerService : NotificationListenerService() {
         if (tracker.current?.key?.sourceApp == sbn.packageName && !controllers.containsKey(sbn.packageName)) {
             DetectionState.log("Notification retirée : ${sbn.packageName}")
             handle(tracker.onPlayerGone())
+            syncPlaybackWakeLock()
         }
     }
 
@@ -409,6 +429,58 @@ class NovaListenerService : NotificationListenerService() {
     }
 
     /**
+     * Garde le CPU éveillé pendant une écoute réelle : le service au premier plan protège le processus,
+     * mais ne garantit pas à lui seul que le CPU exécutera le ticker quand l'écran s'éteint.
+     * Le bail expire automatiquement après 10 min et est renouvelé toutes les 5 min par le ticker.
+     */
+    private fun syncPlaybackWakeLock() {
+        val shouldHold = tracker.current?.playingSince != null
+        val existing = playbackWakeLock
+        if (!shouldHold) {
+            if (existing?.isHeld == true) {
+                runCatching { existing.release() }
+                    .onFailure { Log.w(tag, "Libération du verrou CPU impossible", it); DetectionState.error(it) }
+                DetectionState.log("🔋 Verrou CPU libéré (aucune lecture active)")
+            }
+            playbackWakeLock = null
+            playbackWakeLockAcquiredAt = 0L
+            return
+        }
+
+        val now = SystemClock.elapsedRealtime()
+        val isHeld = existing?.isHeld == true
+        val shouldRenew = isHeld && now - playbackWakeLockAcquiredAt >= PLAYBACK_WAKE_LOCK_RENEW_MS
+        if (isHeld && !shouldRenew) return
+
+        runCatching {
+            if (isHeld) existing?.release()
+            val lock = existing ?: getSystemService(PowerManager::class.java).newWakeLock(
+                PowerManager.PARTIAL_WAKE_LOCK,
+                "$packageName:NovaStatsPlayback"
+            ).apply { setReferenceCounted(false) }
+            lock.acquire(PLAYBACK_WAKE_LOCK_TIMEOUT_MS)
+            playbackWakeLock = lock
+            playbackWakeLockAcquiredAt = now
+            DetectionState.log(if (isHeld) "🔋 Verrou CPU renouvelé (lecture active)" else "🔋 Verrou CPU actif (lecture active)")
+        }.onFailure {
+            Log.e(tag, "Verrou CPU indisponible", it)
+            DetectionState.error(it)
+            DetectionState.log("⚠️ Verrou CPU indisponible : ${it.javaClass.simpleName}")
+        }
+    }
+
+    private fun releasePlaybackWakeLock() {
+        val lock = playbackWakeLock
+        playbackWakeLock = null
+        playbackWakeLockAcquiredAt = 0L
+        if (lock?.isHeld == true) {
+            runCatching { lock.release() }
+                .onFailure { Log.w(tag, "Libération du verrou CPU impossible", it); DetectionState.error(it) }
+            DetectionState.log("🔋 Verrou CPU libéré (service arrêté)")
+        }
+    }
+
+    /**
      * Ticker 1 s — sur le **thread principal**, comme les callbacks MediaSession : le tracker n'est ainsi jamais
      * touché par deux threads à la fois (plus de course entre un tick et un changement de titre).
      */
@@ -429,7 +501,9 @@ class NovaListenerService : NotificationListenerService() {
                     staleLoggedFor = null
                     DetectionState.playerSilent(false)
                 }
-                handle(tracker.onTick(positionMs = activePosition(), positionFresh = activeFresh()))
+                val tickEvents = tracker.onTick(positionMs = activePosition(), positionFresh = activeFresh())
+                syncPlaybackWakeLock()
+                handle(tickEvents)
                 ServiceHealth.heartbeat(this@NovaListenerService)
                 val cur = tracker.current
                 if (cur != null) {
@@ -619,6 +693,8 @@ class NovaListenerService : NotificationListenerService() {
          * en pause, la ligne ne change plus, donc plus aucune écriture Room (l'app peut dormir).
          */
         private const val NOW_PLAYING_EVERY_MS = 2_000L
+        private const val PLAYBACK_WAKE_LOCK_TIMEOUT_MS = 10 * 60_000L
+        private const val PLAYBACK_WAKE_LOCK_RENEW_MS = 5 * 60_000L
 
         /** Regroupement des recalculs : un cycle complet par rafale d'écoutes, pas un par écoute. */
         private const val REBUILD_DEBOUNCE_MS = 12_000L
