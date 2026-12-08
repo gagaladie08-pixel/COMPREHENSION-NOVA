@@ -137,6 +137,8 @@ dependencies {
     // Background / prefs
     implementation(libs.androidx.work.runtime)
     implementation(libs.androidx.datastore.preferences)
+    // Connexion directe en lecture seule au MediaSessionService Media3 de GagMusic.
+    implementation(libs.androidx.media3.session)
 
     // Sérialisation JSON (import/export)
     implementation(libs.kotlinx.serialization.json)

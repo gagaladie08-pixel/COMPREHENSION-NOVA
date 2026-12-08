@@ -62,6 +62,8 @@ class NovaListenerService : NotificationListenerService() {
     private var blacklistKeywords: Set<String> = emptySet()
     private var filterLongTracks = true
     private var activePackage: String? = null
+    private var gagMusicBridge: GagMusicSessionBridge? = null
+    private var gagMusicPlaybackState: Int? = null
 
     /* ---- ♻️ Récupération du temps perdu pendant un gel (voir FrozenRecovery) ---- */
     /** Le repère de gel n'est évalué qu'une fois par connexion du listener. */
@@ -89,7 +91,12 @@ class NovaListenerService : NotificationListenerService() {
         DetectionState.bind(this)
         DetectionState.log("Service créé")
         scope.launch {
-            launch { app.settings.backgroundMonitoringWakeLock.collect { backgroundMonitoringEnabled = it } }
+            launch {
+                app.settings.backgroundMonitoringWakeLock.collect { enabled ->
+                    backgroundMonitoringEnabled = enabled
+                    mainHandler.post { if (enabled) refreshSessions() else closeGagMusicBridge() }
+                }
+            }
             launch { app.settings.thresholdSec.collect { tracker.updateThreshold(it); DetectionState.log("Seuil : ${it}s") } }
             launch { app.settings.blacklistArtists.collect { blacklistArtists = it.map { a -> a.trim().lowercase() }.toSet() } }
             launch { app.settings.filterLongTracks.collect { filterLongTracks = it } }
@@ -140,6 +147,7 @@ class NovaListenerService : NotificationListenerService() {
         cancelPendingPlayerGone()
         unbindAll()
         tickJob?.cancel()
+        closeGagMusicBridge()
         // On ne recevra plus d'événements : clôture propre de l'écoute en cours (sinon son chrono continuerait à tourner)
         activePackage = null
         handle(tracker.onPlayerGone())
@@ -155,6 +163,7 @@ class NovaListenerService : NotificationListenerService() {
         cancelPendingPlayerGone()
         unbindAll()
         tickJob?.cancel()
+        closeGagMusicBridge()
         // Arrête d'abord les écritures du scope; la clôture finale est alors persistée sans concurrence.
         scope.cancel()
         val finalEvents = tracker.onPlayerGone()
@@ -208,8 +217,8 @@ class NovaListenerService : NotificationListenerService() {
             if (needsAttach) {
                 if (existing == null) DetectionState.log("Session détectée : $pkg")
                 val callback = object : MediaController.Callback() {
-                    override fun onMetadataChanged(metadata: MediaMetadata?) { onSession(controller, metadata, controller.playbackState) }
-                    override fun onPlaybackStateChanged(state: PlaybackState?) { onSession(controller, controller.metadata, state) }
+                    override fun onMetadataChanged(metadata: MediaMetadata?) { onSession(pkg, metadata, controller.playbackState) }
+                    override fun onPlaybackStateChanged(state: PlaybackState?) { onSession(pkg, controller.metadata, state) }
                     override fun onSessionDestroyed() {
                         DetectionState.log("Session détruite : $pkg")
                         // Une ancienne session peut signaler sa destruction après que le lecteur en a créé une nouvelle.
@@ -221,17 +230,57 @@ class NovaListenerService : NotificationListenerService() {
                 }
                 controller.registerCallback(callback, mainHandler)
                 callbacks[pkg] = callback
-                onSession(controller, controller.metadata, controller.playbackState)
+                onSession(pkg, controller.metadata, controller.playbackState)
             } else if (reconcileExisting) {
                 // Relecture périodique des états : certains lecteurs changent leur session sans envoyer le callback attendu.
                 // Ne réinjecte pas les vieilles sessions en pause des autres lecteurs.
                 val state = controller.playbackState
                 if (state?.state == PlaybackState.STATE_PLAYING || tracker.current?.key?.sourceApp == pkg) {
-                    onSession(controller, controller.metadata, state)
+                    onSession(pkg, controller.metadata, state)
                 }
             }
         }
         controllers = wanted
+        syncGagMusicBridge(wanted.containsKey(GAGMUSIC_PACKAGE))
+    }
+
+    private fun syncGagMusicBridge(gagMusicSessionVisible: Boolean) {
+        if (backgroundMonitoringEnabled && gagMusicSessionVisible) {
+            if (gagMusicBridge == null) {
+                gagMusicBridge = GagMusicSessionBridge(
+                    context = this,
+                    onSnapshot = { metadata, state ->
+                        if (metadata == null) {
+                            gagMusicPlaybackState = state?.state
+                            if (tracker.current?.key?.sourceApp == GAGMUSIC_PACKAGE &&
+                                state?.state in setOf(PlaybackState.STATE_NONE, PlaybackState.STATE_STOPPED)) {
+                                activePackage = null
+                                handle(tracker.onPlayerGone())
+                                syncPlaybackWakeLock()
+                            }
+                        } else {
+                            gagMusicPlaybackState = state?.state
+                            onSession(GAGMUSIC_PACKAGE, metadata, state)
+                        }
+                    },
+                    onConnected = { DetectionState.log("✅ Liaison directe GagMusic active (lecture seule)") },
+                    onError = { error ->
+                        DetectionState.log("Lien direct GagMusic indisponible — MediaSession Android en secours")
+                        DetectionState.error(error)
+                    }
+                )
+                DetectionState.log("Lien direct GagMusic : connexion Media3 en lecture seule")
+            }
+            gagMusicBridge?.connectIfNeeded()
+        } else if (!gagMusicSessionVisible && tracker.current?.key?.sourceApp != GAGMUSIC_PACKAGE) {
+            closeGagMusicBridge()
+        }
+    }
+
+    private fun closeGagMusicBridge() {
+        gagMusicBridge?.close()
+        gagMusicBridge = null
+        gagMusicPlaybackState = null
     }
 
     /** Un remplacement très bref de MediaSession ne doit pas clore une écoute à 0 seconde. */
@@ -262,25 +311,26 @@ class NovaListenerService : NotificationListenerService() {
         controllers = emptyMap()
     }
 
-    private fun onSession(c: MediaController, metadata: MediaMetadata?, state: PlaybackState?) {
+    private fun onSession(packageName: String, metadata: MediaMetadata?, state: PlaybackState?) {
         try {
             if (metadata == null) {
-                DetectionState.log("${c.packageName} : pas de métadonnées (état ${stateName(state)})")
+                DetectionState.log("$packageName : pas de métadonnées (état ${stateName(state)})")
                 return
             }
             val title = metadata.getString(MediaMetadata.METADATA_KEY_TITLE)?.takeIf { it.isNotBlank() }
                 ?: metadata.getString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE)?.takeIf { it.isNotBlank() }
             if (title == null) {
-                DetectionState.log("${c.packageName} : pas de titre dans les métadonnées (état ${stateName(state)})")
+                DetectionState.log("$packageName : pas de titre dans les métadonnées (état ${stateName(state)})")
                 return
             }
             val isPlaying = state?.state == PlaybackState.STATE_PLAYING
             // Multi-players : premier arrivé prioritaire, switch seulement si l'actif est en pause
-            if (activePackage != null && activePackage != c.packageName) {
-                val activeState = controllers[activePackage]?.playbackState?.state
+            if (activePackage != null && activePackage != packageName) {
+                val activeState = if (activePackage == GAGMUSIC_PACKAGE) gagMusicPlaybackState
+                    else controllers[activePackage]?.playbackState?.state
                 if (activeState == PlaybackState.STATE_PLAYING) return
             }
-            if (isPlaying) activePackage = c.packageName
+            if (isPlaying) activePackage = packageName
 
             val artist = metadata.getString(MediaMetadata.METADATA_KEY_ARTIST)
                 ?: metadata.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST)
@@ -300,16 +350,16 @@ class NovaListenerService : NotificationListenerService() {
                 artist = artist,
                 album = metadata.getString(MediaMetadata.METADATA_KEY_ALBUM),
                 durationMs = durationMs,
-                sourceApp = c.packageName,
+                sourceApp = packageName,
                 albumArtist = metadata.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST)
             )
             cancelPendingPlayerGone()
             val position = realPosition(state)
             // ♻️ Premier titre vu après une reconnexion : y a-t-il eu un gel récupérable ?
-            if (!recoveryChecked && isPlaying) evaluateFrozenRecovery(key, c.packageName, position)
+            if (!recoveryChecked && isPlaying) evaluateFrozenRecovery(key, packageName, position)
             if (tracker.current?.key != key) {
                 DetectionState.lastTrack(key.display)
-                DetectionState.log("▶ ${key.display} [${c.packageName}] ${stateName(state)}")
+                DetectionState.log("▶ ${key.display} [$packageName] ${stateName(state)}")
             }
             // onTrackChanged gère aussi le même titre (mise à jour de position + détection de loop)
             val fresh = playerFresh(state)
@@ -742,6 +792,7 @@ class NovaListenerService : NotificationListenerService() {
          * Écriture de la ligne « en cours de lecture » au plus toutes les 2 s, et **uniquement en lecture** :
          * en pause, la ligne ne change plus, donc plus aucune écriture Room (l'app peut dormir).
          */
+        private const val GAGMUSIC_PACKAGE = "com.gagmusic.app"
         private const val NOW_PLAYING_EVERY_MS = 2_000L
         private const val ACTIVE_SESSION_REFRESH_MS = 15_000L
         private const val SESSION_REPLACEMENT_GRACE_MS = 3_000L

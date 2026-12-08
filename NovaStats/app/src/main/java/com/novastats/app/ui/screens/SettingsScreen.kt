@@ -1067,7 +1067,7 @@ private fun ServicePage(onOpenHealth: () -> Unit = {}) {
                 Spacer(Modifier.height(8.dp))
                 ToggleRow(
                     "Surveillance renforcée en arrière-plan",
-                    "Garde le CPU éveillé et revérifie les sessions musicales toutes les 15 s en arrière-plan. Peut augmenter la consommation de batterie écran éteint.",
+                    "Garde le CPU éveillé, revérifie les sessions toutes les 15 s et active le lien direct en lecture seule avec GagMusic. Peut augmenter la batterie écran éteint.",
                     backgroundWakeLock
                 ) { scope.launch { settings.setBackgroundMonitoringWakeLock(it) } }
                 Spacer(Modifier.height(8.dp))
