@@ -3,7 +3,7 @@ package com.novastats.app.service
 import android.content.ComponentName
 import android.content.Context
 import android.media.MediaMetadata as AndroidMediaMetadata
-import android.media.PlaybackState as AndroidPlaybackState
+import android.media.session.PlaybackState as AndroidPlaybackState
 import android.os.SystemClock
 import androidx.media3.common.Player
 import androidx.media3.session.MediaController
