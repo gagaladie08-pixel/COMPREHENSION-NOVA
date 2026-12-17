@@ -1,0 +1,46 @@
+name: Test NovaStats source
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "NovaStats/**"
+      - ".github/workflows/android.yml"
+  pull_request:
+    paths:
+      - "NovaStats/**"
+      - ".github/workflows/android.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: novastats-source-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Test source project (no APK or release)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: NovaStats
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check Room schema consistency
+        working-directory: ${{ github.workspace }}
+        run: python3 NovaStats/tools/check_schema.py
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Run JVM tests
+        run: gradle :app:testDebugUnitTest --no-daemon --stacktrace

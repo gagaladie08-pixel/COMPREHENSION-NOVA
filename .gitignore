@@ -1,0 +1,38 @@
+.cache/
+
+# Gradle, Kotlin, Android Studio and generated build output
+**/.gradle/
+**/.kotlin/
+**/build/
+**/local.properties
+**/api_keys.properties
+**/.idea/
+**/*.iml
+**/captures/
+**/artifacts/
+**/.externalNativeBuild/
+**/.cxx/
+**/app/release/
+**/app/debug/
+
+# Local archives and key material are private by default
+*.apk
+*.aab
+# Prebuilt GagMusic release bundles are source inputs, not part of the integration patch.
+GagMusic/apk/*.zip
+# Archived source/release downloads are large recovery inputs, not deliverables.
+GagMusic/downloads/
+*.jks
+*.keystore
+*.p12
+*.pfx
+private-signing/
+
+# Public test keys are intentionally versioned for reproducible debug installs
+!GagMusic/signing/gagmusic-test.p12
+!NovaStats/keystore/debug.p12
+
+# Editor and Python artifacts
+.DS_Store
+__pycache__/
+*.py[cod]
