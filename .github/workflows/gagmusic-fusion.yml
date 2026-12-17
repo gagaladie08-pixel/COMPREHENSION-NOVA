@@ -41,7 +41,10 @@ jobs:
           gradle-version: "8.11.1"
 
       - name: Run JVM tests
-        run: gradle :app:testDebugUnitTest :stats:testDebugUnitTest --no-daemon --stacktrace
+        id: jvm-tests
+        run: |
+          set -o pipefail
+          gradle :app:testDebugUnitTest :stats:testDebugUnitTest --no-daemon --stacktrace 2>&1 | tee "$RUNNER_TEMP/gagmusic-tests.log"
         env:
           LASTFM_API_KEY: ${{ secrets.LASTFM_API_KEY }}
           SPOTIFY_CLIENT_ID: ${{ secrets.SPOTIFY_CLIENT_ID }}
@@ -53,6 +56,16 @@ jobs:
           THEAUDIODB_API_KEY: ${{ secrets.THEAUDIODB_API_KEY }}
           GENIUS_ACCESS_TOKEN: ${{ secrets.GENIUS_ACCESS_TOKEN }}
           YOUTUBE_API_KEY: ${{ secrets.YOUTUBE_API_KEY }}
+
+      - name: Expose Gradle failure details in check annotations
+        if: always() && steps.jvm-tests.outcome == 'failure'
+        run: |
+          if [ -f "$RUNNER_TEMP/gagmusic-tests.log" ]; then
+            grep -E 'What went wrong:|Execution failed|e: .*\.kt:|error:|FAILED|Could not resolve|Could not find|No matching variant|Caused by:' "$RUNNER_TEMP/gagmusic-tests.log" | tail -n 40 | while IFS= read -r line; do
+              escaped=$(printf '%s' "$line" | sed 's/%/%25/g')
+              printf '::error title=Gradle test failure::%s\n' "$escaped"
+            done
+          fi
 
       - name: Assemble integrated APK
         run: gradle :app:assembleDebug --no-daemon --stacktrace
