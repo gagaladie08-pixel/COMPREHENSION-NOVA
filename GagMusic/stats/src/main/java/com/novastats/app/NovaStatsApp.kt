@@ -27,7 +27,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 /** Point d'entrée : conteneur de dépendances minimal (pas de Hilt pour l'instant — simple et lisible). */
-class NovaStatsApp : Application(), ImageLoaderFactory {
+open class NovaStatsApp : Application(), ImageLoaderFactory {
 
     val database: NovaDatabase by lazy { NovaDatabase.get(this) }
     val settings: SettingsRepository by lazy { SettingsRepository(this) }

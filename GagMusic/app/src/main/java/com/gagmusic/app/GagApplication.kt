@@ -54,7 +54,7 @@ class GagApplication : com.novastats.app.NovaStatsApp() {
                         validatedAt = event.at,
                         albumArtist = event.albumArtist ?: track?.catalogAlbumArtist,
                     )
-                }.sortedBy { it.eventId }
+                }.sortedBy { it.eventId }.toList()
             }.distinctUntilChanged().collect { events ->
                 if (events.isEmpty()) return@collect
                 val importer = GagListenStatsImporter(database, library)
