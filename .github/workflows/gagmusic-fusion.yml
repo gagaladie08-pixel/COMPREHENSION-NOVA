@@ -1,0 +1,76 @@
+name: Build integrated GagMusic + Stats APK
+
+on:
+  push:
+    branches: ["**"]
+    paths:
+      - "GagMusic/**"
+      - "NovaStats/**"
+      - ".github/workflows/gagmusic-fusion.yml"
+  pull_request:
+    paths:
+      - "GagMusic/**"
+      - "NovaStats/**"
+      - ".github/workflows/gagmusic-fusion.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gagmusic-fusion-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Test and assemble integrated debug APK
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: GagMusic
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+
+      - name: Run JVM tests
+        run: gradle :app:testDebugUnitTest :stats:testDebugUnitTest --no-daemon --stacktrace
+        env:
+          LASTFM_API_KEY: ${{ secrets.LASTFM_API_KEY }}
+          SPOTIFY_CLIENT_ID: ${{ secrets.SPOTIFY_CLIENT_ID }}
+          SPOTIFY_CLIENT_SECRET: ${{ secrets.SPOTIFY_CLIENT_SECRET }}
+          FANART_API_KEY: ${{ secrets.FANART_API_KEY }}
+          GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
+          GOOGLE_ENGINE_ID: ${{ secrets.GOOGLE_ENGINE_ID }}
+          DISCOGS_TOKEN: ${{ secrets.DISCOGS_TOKEN }}
+          THEAUDIODB_API_KEY: ${{ secrets.THEAUDIODB_API_KEY }}
+          GENIUS_ACCESS_TOKEN: ${{ secrets.GENIUS_ACCESS_TOKEN }}
+          YOUTUBE_API_KEY: ${{ secrets.YOUTUBE_API_KEY }}
+
+      - name: Assemble integrated APK
+        run: gradle :app:assembleDebug --no-daemon --stacktrace
+        env:
+          LASTFM_API_KEY: ${{ secrets.LASTFM_API_KEY }}
+          SPOTIFY_CLIENT_ID: ${{ secrets.SPOTIFY_CLIENT_ID }}
+          SPOTIFY_CLIENT_SECRET: ${{ secrets.SPOTIFY_CLIENT_SECRET }}
+          FANART_API_KEY: ${{ secrets.FANART_API_KEY }}
+          GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
+          GOOGLE_ENGINE_ID: ${{ secrets.GOOGLE_ENGINE_ID }}
+          DISCOGS_TOKEN: ${{ secrets.DISCOGS_TOKEN }}
+          THEAUDIODB_API_KEY: ${{ secrets.THEAUDIODB_API_KEY }}
+          GENIUS_ACCESS_TOKEN: ${{ secrets.GENIUS_ACCESS_TOKEN }}
+          YOUTUBE_API_KEY: ${{ secrets.YOUTUBE_API_KEY }}
+
+      - name: Upload private debug artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: GagMusic-fusion-debug-apk
+          path: GagMusic/app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 30

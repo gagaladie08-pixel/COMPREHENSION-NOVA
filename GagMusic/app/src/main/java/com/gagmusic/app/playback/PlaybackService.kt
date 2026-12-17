@@ -1,0 +1,205 @@
+package com.gagmusic.app.playback
+
+import android.app.PendingIntent
+import android.content.Intent
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
+import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.session.MediaSession
+import androidx.media3.session.MediaSessionService
+import androidx.media3.session.SessionCommands
+import com.gagmusic.app.MainActivity
+import com.gagmusic.app.GagApplication
+import com.gagmusic.app.data.*
+import com.gagmusic.app.enrichment.ArtistPlayback
+import com.gagmusic.app.enrichment.artistRequestsForTrack
+import com.gagmusic.app.enrichment.LyricPlayback
+import com.gagmusic.app.enrichment.MusicQuery
+import android.content.SharedPreferences
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.combine
+
+@UnstableApi
+class PlaybackService : MediaSessionService() {
+    private lateinit var player: ExoPlayer
+    private var session: MediaSession? = null
+    private val handler = Handler(Looper.getMainLooper())
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val counter = PassageCounter()
+    private var passageId: String? = null
+    private var lastPlaying = false
+    private val lyricPlayback = MutableStateFlow<LyricPlayback?>(null)
+    /** Mirrors the ViewModel's persisted choice; the service owns the countdown. */
+    private val preferences: SharedPreferences by lazy { getSharedPreferences("gagmusic_playback", 0) }
+    private var repeatMode: RepeatMode = RepeatMode.OFF
+    private var repeatTimes: Int = 3
+    private var repeatCounter: RepeatTimesCounter? = null
+    private var counterTrackId: String? = null
+    private fun refreshRepeatSetting() {
+        repeatMode = runCatching { RepeatMode.valueOf(preferences.getString("repeat_mode", RepeatMode.OFF.name)!!) }.getOrDefault(RepeatMode.OFF)
+        repeatTimes = preferences.getInt("repeat_times", 3).coerceIn(2, 99)
+    }
+    private val app get() = application as GagApplication
+    private val repository get() = (application as GagApplication).repository
+    private val ticker = object : Runnable {
+        override fun run() {
+            sample()
+            handler.postDelayed(this, 200)
+        }
+    }
+    private fun sample(position: Long = player.currentPosition, playing: Boolean = player.isPlaying) {
+        val id = player.currentMediaItem?.mediaId ?: return
+        if (id != passageId) {
+            passageId = id
+            counter.newPassage(position, SystemClock.elapsedRealtime(), playing, player.playbackParameters.speed)
+        } else if (counter.sample(position, SystemClock.elapsedRealtime(), playing, player.playbackParameters.speed)) {
+            repository.recordListen(id)
+        }
+        lastPlaying = playing
+    }
+    private fun publishLyricsRequest() {
+        val item = player.currentMediaItem
+        lyricPlayback.value = item?.let {
+            val metadata = it.mediaMetadata
+            val duration = metadata.extras?.getLong("duration_ms")?.takeIf { d -> d > 0 } ?: player.duration.coerceAtLeast(0)
+            LyricPlayback(it.mediaId, MusicQuery(metadata.title?.toString().orEmpty(), metadata.artist?.toString().orEmpty(), metadata.albumTitle?.toString().orEmpty(), duration), player.isPlaying)
+        }
+    }
+    /**
+     * Decides whether an automatically finished track must start again.
+     *
+     * The budget is per track: [previousIndex] identifies the track that just ended, and
+     * the counter is rebuilt whenever that track changes, so the countdown never leaks
+     * from one song to the next.
+     */
+    private fun repeatReplaysPrevious(previousIndex: Int): Boolean {
+        refreshRepeatSetting()
+        if (repeatMode != RepeatMode.TIMES) { RepeatProgress.write(preferences, null, 0, 0); return false }
+        if (previousIndex !in 0 until player.mediaItemCount) return false
+        val id = player.getMediaItemAt(previousIndex).mediaId
+        if (counterTrackId != id) { counterTrackId = id; repeatCounter = RepeatTimesCounter(repeatTimes) }
+        val counter = repeatCounter ?: RepeatTimesCounter(repeatTimes).also { repeatCounter = it }
+        if (counter.finished) { RepeatProgress.write(preferences, null, 0, 0); return false }
+        val again = counter.onTrackEnded()
+        // Publish the countdown so the queue can show "3/7" instead of leaving the user
+        // guessing how many plays are left.
+        RepeatProgress.write(preferences, id, counter.currentPlay, counter.plays)
+        return again
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        refreshRepeatSetting()
+        player = ExoPlayer.Builder(this).build().apply {
+            setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build(), true)
+            setHandleAudioBecomingNoisy(true)
+            setWakeMode(C.WAKE_MODE_LOCAL)
+            addListener(object : Player.Listener {
+                override fun onEvents(player: Player, events: Player.Events) { publishLyricsRequest() }
+                override fun onIsPlayingChanged(isPlaying: Boolean) { sample(playing = isPlaying) }
+                override fun onPlaybackStateChanged(playbackState: Int) {
+                    if (playbackState == Player.STATE_ENDED) sample(playing = false)
+                }
+                override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) {
+                    val now = SystemClock.elapsedRealtime()
+                    val oldId = oldPosition.mediaItem?.mediaId
+                    // Credit the tail before a natural transition/seek; never credit the jump.
+                    if (oldId != null && oldId == passageId && counter.sample(oldPosition.positionMs, now, lastPlaying, player.playbackParameters.speed)) repository.recordListen(oldId)
+                    if (reason == Player.DISCONTINUITY_REASON_SEEK && oldId == newPosition.mediaItem?.mediaId) {
+                        counter.rebase(newPosition.positionMs, now, player.isPlaying, player.playbackParameters.speed)
+                    } else {
+                        passageId = newPosition.mediaItem?.mediaId
+                        counter.newPassage(newPosition.positionMs, now, player.isPlaying, player.playbackParameters.speed)
+                    }
+                    lastPlaying = player.isPlaying
+                }
+                override fun onMediaItemTransition(mediaItem: androidx.media3.common.MediaItem?, reason: Int) {
+                    // "Repeat N times" is our own mode: Media3 already moved to the next
+                    // item, so we undo the move and replay the one that just finished
+                    // until the budget is spent. Only automatic transitions are undone;
+                    // a manual skip always wins.
+                    if (reason != Player.MEDIA_ITEM_TRANSITION_REASON_AUTO) return
+                    val previous = player.currentMediaItemIndex - 1
+                    if (previous < 0 || !repeatReplaysPrevious(previous)) return
+                    player.seekTo(previous, 0)
+                    player.play()
+                }
+            })
+        }
+        val intent = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        session = MediaSession.Builder(this, player).setSessionActivity(intent).setCallback(sessionCallback()).build()
+        handler.post(ticker)
+        scope.launch {
+            combine(lyricPlayback, repository.data, repository.localDataReady, app.lyricPreferences.automatic) { playback, local, ready, enabled ->
+                app.automaticLyrics.onPlayback(playback?.takeUnless { it.trackId in local.hidden }, enabled, playback?.let { local.lyrics[it.trackId] }, ready,
+                    stored = playback?.let { local.automaticLyrics[it.trackId] })
+            }.collect { }
+        }
+        scope.launch {
+            combine(lyricPlayback, repository.library, repository.data, repository.localDataReady, app.artistPreferences.state) { playback, library, local, ready, settings ->
+                val active = playback?.takeIf { it.playing && it.trackId !in local.hidden }
+                val artists = if (active == null) emptyList() else artistGroups(playableTracks(library.tracks, local.hidden), local.catalog).filter { group -> group.tracks.any { it.id == active.trackId } }
+                val track = active?.let { playing -> library.tracks.firstOrNull { it.id == playing.trackId } }
+                val request = track?.let { ArtistPlayback(it.id, artistRequestsForTrack(it, local, artists), true) }
+                app.automaticArtists.onPlayback(request, settings, artists.associate { it.id to artistNote(it, local) }, ready)
+            }.collect { }
+        }
+        scope.launch {
+            repository.data.collect { local ->
+                if (player.currentMediaItem?.mediaId in local.hidden) {
+                    val next = (player.currentMediaItemIndex + 1 until player.mediaItemCount).firstOrNull { player.getMediaItemAt(it).mediaId !in local.hidden }
+                    if (next == null) { player.stop(); player.clearMediaItems() }
+                    else player.seekTo(next, 0)
+                }
+                for (i in player.mediaItemCount - 1 downTo 0) {
+                    if (player.getMediaItemAt(i).mediaId in local.hidden) player.removeMediaItem(i)
+                }
+            }
+        }
+    }
+    override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? = session
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        refreshRepeatSetting()
+        if (!player.playWhenReady || player.mediaItemCount == 0 || player.playbackState == Player.STATE_ENDED) stopSelf()
+    }
+
+    override fun onDestroy() {
+        handler.removeCallbacksAndMessages(null)
+        scope.cancel()
+        app.automaticLyrics.stop()
+        app.automaticArtists.stop()
+        session?.release()
+        player.release()
+        super.onDestroy()
+    }
+
+    companion object {
+        const val NOVASTATS_PACKAGE = "com.novastats.app"
+
+        internal val NOVASTATS_READ_ONLY_PLAYER_COMMANDS: Player.Commands = Player.Commands.Builder()
+            .addAll(Player.COMMAND_GET_CURRENT_MEDIA_ITEM, Player.COMMAND_GET_METADATA)
+            .build()
+
+        internal fun sessionCallback(ownUid: Int = android.os.Process.myUid()): MediaSession.Callback = object : MediaSession.Callback {
+            override fun onConnect(session: MediaSession, controller: MediaSession.ControllerInfo): MediaSession.ConnectionResult = when {
+                controller.uid == ownUid -> super.onConnect(session, controller)
+                controller.packageName == NOVASTATS_PACKAGE -> MediaSession.ConnectionResult.accept(
+                    SessionCommands.EMPTY,
+                    NOVASTATS_READ_ONLY_PLAYER_COMMANDS,
+                )
+                controller.isTrusted -> super.onConnect(session, controller)
+                else -> MediaSession.ConnectionResult.reject()
+            }
+        }
+    }
+}
