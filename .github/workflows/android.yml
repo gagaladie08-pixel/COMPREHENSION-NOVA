@@ -2,7 +2,7 @@ name: Test NovaStats source
 
 on:
   push:
-    branches: ["**"]
+    branches: [main]
     paths:
       - "NovaStats/**"
       - ".github/workflows/android.yml"

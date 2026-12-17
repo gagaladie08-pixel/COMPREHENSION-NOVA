@@ -2,7 +2,7 @@ name: Build integrated GagMusic + Stats APK
 
 on:
   push:
-    branches: ["**"]
+    branches: [main]
     paths:
       - "GagMusic/**"
       - "NovaStats/**"
@@ -66,6 +66,25 @@ jobs:
               printf '::error title=Gradle test failure::%s\n' "$escaped"
             done
           fi
+          python3 - <<'PY'
+          from pathlib import Path
+          from xml.etree import ElementTree as ET
+          for report in Path("app/build/test-results").rglob("TEST-*.xml"):
+              try:
+                  suite = ET.parse(report).getroot()
+              except ET.ParseError:
+                  continue
+              for case in suite.iter("testcase"):
+                  for failure in list(case):
+                      if failure.tag not in {"failure", "error"}:
+                          continue
+                      causes = [line.strip() for line in (failure.text or "").splitlines()
+                                if "Caused by:" in line or "AssertionError" in line or "Exception:" in line]
+                      detail = " | ".join(causes[-4:])
+                      message = f"{case.get('classname', '')}.{case.get('name', '')}: {failure.get('message', '')} {detail}"[:1800]
+                      message = message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+                      print(f"::error title=Gradle test case::{message}")
+          PY
 
       - name: Assemble integrated APK
         run: gradle :app:assembleDebug --no-daemon --stacktrace
